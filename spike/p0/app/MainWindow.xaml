@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Window
+    x:Class="ItInv.P0.App.MainWindow"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    Title="IT Inventory (P0 test)">
+    <Window.SystemBackdrop>
+        <MicaBackdrop />
+    </Window.SystemBackdrop>
+
+    <ScrollViewer>
+        <StackPanel Padding="32,24" Spacing="16" MaxWidth="720" HorizontalAlignment="Left">
+            <TextBlock Text="This device" Style="{StaticResource TitleTextBlockStyle}" />
+
+            <Grid ColumnSpacing="24" RowSpacing="6">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="*" />
+                </Grid.ColumnDefinitions>
+                <Grid.RowDefinitions>
+                    <RowDefinition /><RowDefinition /><RowDefinition /><RowDefinition />
+                </Grid.RowDefinitions>
+                <TextBlock Text="PC name" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                <TextBlock x:Name="PcName" Grid.Column="1" IsTextSelectionEnabled="True" />
+                <TextBlock Grid.Row="1" Text="Windows" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                <TextBlock x:Name="OsName" Grid.Row="1" Grid.Column="1" IsTextSelectionEnabled="True" />
+                <TextBlock Grid.Row="2" Text="Signed in as" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                <TextBlock x:Name="UserName" Grid.Row="2" Grid.Column="1" IsTextSelectionEnabled="True" />
+                <TextBlock Grid.Row="3" Text="Owner" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                <TextBlock Grid.Row="3" Grid.Column="1" Text="(comes from the inventory in P2: not connected in this test)" Foreground="{ThemeResource TextFillColorTertiaryBrush}" />
+            </Grid>
+
+            <InfoBar x:Name="ServiceBar" IsOpen="True" IsClosable="False" Severity="Informational" Title="Service" Message="Checking…" />
+
+            <TextBlock Text="Actions" Style="{StaticResource SubtitleTextBlockStyle}" />
+            <StackPanel Orientation="Horizontal" Spacing="8">
+                <Button x:Name="SyncBtn" Content="Sync now" Style="{StaticResource AccentButtonStyle}" Click="Sync_Click" />
+                <Button x:Name="DnsBtn" Content="Flush DNS" Click="Dns_Click" />
+                <Button x:Name="WhoBtn" Content="Who am I (as the service sees it)" Click="Who_Click" />
+            </StackPanel>
+            <TextBlock x:Name="Result" TextWrapping="Wrap" IsTextSelectionEnabled="True" FontFamily="Consolas" FontSize="12" />
+
+            <TextBlock x:Name="Timing" Foreground="{ThemeResource TextFillColorTertiaryBrush}" FontSize="12" />
+        </StackPanel>
+    </ScrollViewer>
+</Window>

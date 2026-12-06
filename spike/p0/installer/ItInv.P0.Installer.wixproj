@@ -1,0 +1,12 @@
+<Project Sdk="WixToolset.Sdk/5.0.2">
+  <!-- P0: WiX v5 (no maintenance-fee EULA); the version for the real installer is decided before P1 -->
+  <PropertyGroup>
+    <OutputName>itinv-agent-p0-$(InstallerPlatform)</OutputName>
+    <ProductVersion Condition="'$(ProductVersion)' == ''">0.0.1</ProductVersion>
+    <DefineConstants>ProductVersion=$(ProductVersion);ServiceDir=$(ServiceDir);AppDir=$(AppDir)</DefineConstants>
+    <SuppressIces>ICE61</SuppressIces>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="WixToolset.Util.wixext" Version="5.0.2" />
+  </ItemGroup>
+</Project>
