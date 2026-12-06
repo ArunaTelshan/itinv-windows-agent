@@ -17,7 +17,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        arch: [x64, arm64]
+        include:
+          - { arch: x64, aot: false, flavor: "" }
+          - { arch: x64, aot: true, flavor: "-aot" }
+          - { arch: arm64, aot: false, flavor: "" }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73  # v6.1.0
@@ -30,11 +33,11 @@ jobs:
 
       - name: Publish the app (WinUI 3, unpackaged, self-contained)
         shell: pwsh
-        run: dotnet publish spike/p0/app -c Release -r win-${{ matrix.arch }} -p:Platform=${{ matrix.arch }} -p:DebugType=none -o out/app
+        run: dotnet publish spike/p0/app -c Release -r win-${{ matrix.arch }} -p:Platform=${{ matrix.arch }} -p:PublishAot=${{ matrix.aot }} -p:DebugType=none -o out/app
 
       - name: Build the MSI
         shell: pwsh
-        run: dotnet build spike/p0/installer -c Release -p:InstallerPlatform=${{ matrix.arch }} -p:ProductVersion=0.0.${{ github.run_number }} -p:ServiceDir="$PWD\out\service" -p:AppDir="$PWD\out\app" -o out/msi
+        run: dotnet build spike/p0/installer -c Release -p:InstallerPlatform=${{ matrix.arch }} -p:Flavor=${{ matrix.flavor }} -p:ProductVersion=0.0.${{ github.run_number }} -p:ServiceDir="$PWD\out\service" -p:AppDir="$PWD\out\app" -o out/msi
 
       - name: Sizes
         shell: pwsh
@@ -42,7 +45,7 @@ jobs:
           function Mb($p) { '{0:N1} MB' -f ((Get-ChildItem $p -Recurse -File | Measure-Object Length -Sum).Sum / 1MB) }
           $n = (Get-ChildItem out/app -Recurse -File).Count
           @(
-            "### P0 sizes (${{ matrix.arch }})",
+            "### P0 sizes (${{ matrix.arch }}${{ matrix.flavor }})",
             "| Part | Size |", "|---|---|",
             "| Service (single file) | $(Mb 'out/service') |",
             "| App folder ($n files) | $(Mb 'out/app') |",
@@ -51,25 +54,6 @@ jobs:
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
-          name: itinv-agent-p0-${{ matrix.arch }}
+          name: itinv-agent-p0-${{ matrix.arch }}${{ matrix.flavor }}
           path: out/msi/*.msi
           retention-days: 14
-
-  # Measurement only: can the app be published with Native AOT (smaller, faster start)?
-  app-aot:
-    runs-on: windows-latest
-    timeout-minutes: 30
-    continue-on-error: true
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73  # v6.1.0
-        with:
-          dotnet-version: "10.0.x"
-      - name: Publish the app with Native AOT
-        shell: pwsh
-        run: dotnet publish spike/p0/app -c Release -r win-x64 -p:Platform=x64 -p:PublishAot=true -p:DebugType=none -o out/app-aot
-      - name: Size
-        shell: pwsh
-        run: |
-          $s = (Get-ChildItem out/app-aot -Recurse -File | Measure-Object Length -Sum).Sum / 1MB
-          "### Native AOT app: {0:N1} MB, {1} files" -f $s, (Get-ChildItem out/app-aot -Recurse -File).Count | Out-File $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
