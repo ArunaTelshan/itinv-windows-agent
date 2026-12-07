@@ -4,5 +4,7 @@ using ItInv.P0.Service;
 
 var builder = Host.CreateApplicationBuilder(args);
 builder.Services.AddWindowsService(o => o.ServiceName = "ItInvAgentP0");
+// P0: every pipe call goes to the Application event log (source ItInvAgentP0), not only warnings
+builder.Logging.AddFilter<Microsoft.Extensions.Logging.EventLog.EventLogLoggerProvider>("ItInv", LogLevel.Information);
 builder.Services.AddHostedService<PipeServer>();
 builder.Build().Run();

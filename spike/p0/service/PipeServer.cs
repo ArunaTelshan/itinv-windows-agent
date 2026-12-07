@@ -16,7 +16,7 @@ public sealed record Caller(string Sid, string Name, uint Pid, uint Session, str
 ///  - only interactive users may connect (NETWORK denied), remote clients are refused, and nobody but SYSTEM/admins
 ///    may create another instance of the pipe (FirstPipeInstance + no CreateNewInstance right), so it can't be squatted;
 ///  - the caller is identified by Windows: the account of the client process's token (pid from the pipe), cross-checked
-///    with impersonation when the client allows it; a caller that can't be identified gets nothing;
+///    with impersonation when the client allows it (a different real account is refused); a caller that can't be identified gets nothing;
 ///  - only fixed commands, one per connection, rate-limited per user, every call logged.
 /// </summary>
 public sealed class PipeServer(ILogger<PipeServer> log) : BackgroundService
@@ -47,7 +47,9 @@ public sealed class PipeServer(ILogger<PipeServer> log) : BackgroundService
     private static NamedPipeServerStream Create(bool first)
     {
         var ps = new PipeSecurity();
-        ps.AddAccessRule(new PipeAccessRule(new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null), PipeAccessRights.FullControl, AccessControlType.Allow));
+        var system = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
+        ps.SetOwner(system);   // the app checks this: a pipe made by anyone else is not ours
+        ps.AddAccessRule(new PipeAccessRule(system, PipeAccessRights.FullControl, AccessControlType.Allow));
         ps.AddAccessRule(new PipeAccessRule(new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null), PipeAccessRights.FullControl, AccessControlType.Allow));
         ps.AddAccessRule(new PipeAccessRule(new SecurityIdentifier(WellKnownSidType.InteractiveSid, null),
             PipeAccessRights.ReadWrite | PipeAccessRights.Synchronize, AccessControlType.Allow));
@@ -72,7 +74,7 @@ public sealed class PipeServer(ILogger<PipeServer> log) : BackgroundService
             else
             {
                 (who, why) = Identify(s);
-                if (who is null) reply = Fail("caller not identified");
+                if (who is null) reply = Fail("caller not identified: " + why);   // P0: reason shown to help testing
                 else
                 {
                     cmd = ReadCmd(line);
@@ -121,11 +123,11 @@ public sealed class PipeServer(ILogger<PipeServer> log) : BackgroundService
             });
             if (impSid is null) check = "impersonation: no user";
             else if (impSid == user.Value.Sid) check = "impersonation: same account";
-            else if (impSid == "S-1-5-7") return (null, "caller hid its identity (anonymous)");
+            else if (impSid == "S-1-5-7") check = "impersonation: client allows none (anonymous); identity from its process";
             else if (impSid == OwnSid) check = "impersonation: not in effect";   // the service's own token came back
             else return (null, "impersonated account differs from the client process");
         }
-        catch (Exception e) { check = "impersonation: " + e.GetType().Name + ": " + e.Message; }
+        catch (Exception e) { check = "impersonation not allowed by the client (" + e.GetType().Name + "); identity from its process"; }
 
         return (new Caller(user.Value.Sid, user.Value.Name, pid, session, PipeNative.ProcessPath(pid), check), null);
     }

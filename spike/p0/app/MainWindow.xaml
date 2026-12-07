@@ -8,8 +8,22 @@
         <MicaBackdrop />
     </Window.SystemBackdrop>
 
-    <ScrollViewer>
-        <StackPanel Padding="32,24" Spacing="16" MaxWidth="720" HorizontalAlignment="Left">
+    <Grid>
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+        </Grid.RowDefinitions>
+
+        <!-- our own title bar on the same Mica background as the page (no separate grey bar) -->
+        <Grid x:Name="AppTitleBar" Height="40" Padding="16,0,0,0">
+            <StackPanel Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+                <Image Source="ms-appx:///Assets/app.ico" Width="16" Height="16" />
+                <TextBlock Text="IT Inventory (P0 test)" Style="{StaticResource CaptionTextBlockStyle}" VerticalAlignment="Center" />
+            </StackPanel>
+        </Grid>
+
+    <ScrollViewer Grid.Row="1">
+        <StackPanel Padding="32,8,32,24" Spacing="16" MaxWidth="720" HorizontalAlignment="Left">
             <TextBlock Text="This device" Style="{StaticResource TitleTextBlockStyle}" />
 
             <Grid ColumnSpacing="24" RowSpacing="6">
@@ -43,4 +57,5 @@
             <TextBlock x:Name="Timing" Foreground="{ThemeResource TextFillColorTertiaryBrush}" FontSize="12" />
         </StackPanel>
     </ScrollViewer>
+    </Grid>
 </Window>

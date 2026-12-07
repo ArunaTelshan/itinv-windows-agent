@@ -31,8 +31,8 @@ public partial class App : Application
         catch (Exception e) { Log.Error("MainWindow", e); throw; }
         try { CreateTray(); Log.Step("tray created"); }
         catch (Exception e) { Log.Error("tray", e); }   // the window still works without the tray
-        if (!trayOnly) ShowWindow();
-        StartupTime.Record(trayOnly ? "tray" : "window");
+        if (trayOnly) StartupTime.Record("tray");   // the window records its own time when it first shows
+        else ShowWindow();
     }
 
     private void CreateTray()
