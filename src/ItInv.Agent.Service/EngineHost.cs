@@ -99,7 +99,7 @@ public sealed partial class EngineHost(ILogger<EngineHost> log) : BackgroundServ
             // a value not given now is kept from the earlier setup
             var old = File.Exists(Paths.SetupFile) ? JsonNode.Parse(File.ReadAllText(Paths.SetupFile)) as JsonObject : null;
             var list = new JsonArray();
-            foreach (var s in servers.Count > 0 ? servers : (old?["servers"] as JsonArray ?? []).Select(n => n?.GetValue<string>() ?? "").Where(x => x != "").ToList()) list.Add(s);
+            foreach (var s in servers.Count > 0 ? servers : (old?["servers"] as JsonArray ?? []).Select(n => n?.GetValue<string>() ?? "").Where(x => x != "").ToList()) list.Add(JsonValue.Create(s));
             WriteJson(Paths.SetupFile, new JsonObject
             {
                 ["servers"] = list,
