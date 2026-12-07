@@ -4,23 +4,25 @@ using System.Runtime.InteropServices;
 using System.Security.AccessControl;
 using System.Security.Principal;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 
 namespace ItInv.P0.Service;
 
 /// <summary>The caller, as Windows tells it: never taken from the request.</summary>
-public sealed record Caller(string Sid, string Name, uint Pid, uint Session, string? Exe, string Level);
+public sealed record Caller(string Sid, string Name, uint Pid, uint Session, string? Exe, string Check);
 
 /// <summary>
 /// Local named pipe for the desktop app. Security rules being tested in P0:
-///  - only interactive users may connect (NETWORK denied: no remote callers), and nobody but SYSTEM/admins may create
-///    another instance of the pipe (FirstPipeInstance + no CreateNewInstance right), so it can't be squatted;
-///  - the caller is identified from the pipe (impersonation at Identification level + client pid/session);
-///    a caller that can't be identified gets nothing;
+///  - only interactive users may connect (NETWORK denied), remote clients are refused, and nobody but SYSTEM/admins
+///    may create another instance of the pipe (FirstPipeInstance + no CreateNewInstance right), so it can't be squatted;
+///  - the caller is identified by Windows: the account of the client process's token (pid from the pipe), cross-checked
+///    with impersonation when the client allows it; a caller that can't be identified gets nothing;
 ///  - only fixed commands, one per connection, rate-limited per user, every call logged.
 /// </summary>
 public sealed class PipeServer(ILogger<PipeServer> log) : BackgroundService
 {
     private readonly ConcurrentDictionary<string, DateTime> _lastTool = new();
+    private static readonly string? OwnSid = WindowsIdentity.GetCurrent().User?.Value;
 
     protected override async Task ExecuteAsync(CancellationToken ct)
     {
@@ -59,73 +61,107 @@ public sealed class PipeServer(ILogger<PipeServer> log) : BackgroundService
         await using var _ = s;
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(stop);
         cts.CancelAfter(TimeSpan.FromSeconds(20));
+        string cmd = "?";
+        Caller? who = null;
+        string? why = null;
         try
         {
             string? line = await Ipc.ReadLineAsync(s, cts.Token);
-            Caller? who = Identify(s);
-            object reply;
-            string cmd = "?";
-            if (who is null) reply = new { ok = false, error = "caller not identified" };
-            else if (line is null) reply = new { ok = false, error = "bad request" };
+            JsonObject reply;
+            if (line is null) reply = Fail("bad request");
             else
             {
-                cmd = ReadCmd(line);
-                reply = Run(cmd, who);
+                (who, why) = Identify(s);
+                if (who is null) reply = Fail("caller not identified");
+                else
+                {
+                    cmd = ReadCmd(line);
+                    reply = Run(cmd, who);
+                }
             }
-            log.LogInformation("pipe: {Cmd} from {User} (pid {Pid}, session {Session}, {Exe})", cmd, who?.Name ?? "unknown", who?.Pid, who?.Session, who?.Exe);
-            await Ipc.WriteLineAsync(s, reply, cts.Token);
+            log.LogInformation("pipe: {Cmd} from {User} (pid {Pid}, session {Session}, {Exe}) {Why}", cmd, who?.Name ?? "unknown", who?.Pid, who?.Session, who?.Exe, why ?? who?.Check);
+            if (s.IsConnected) await Ipc.WriteLineAsync(s, reply, cts.Token);
         }
+        catch (IOException) { }   // the client went away
         catch (Exception e) { log.LogWarning(e, "pipe request failed"); }
     }
+
+    private static JsonObject Fail(string error) => new() { ["ok"] = false, ["error"] = error };
 
     private static string ReadCmd(string line)
     {
         try
         {
             using var doc = JsonDocument.Parse(line);
-            var c = doc.RootElement.TryGetProperty("cmd", out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() ?? "" : "";
+            var c = doc.RootElement.ValueKind == JsonValueKind.Object && doc.RootElement.TryGetProperty("cmd", out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() ?? "" : "";
             return Array.IndexOf(Ipc.Commands, c) >= 0 ? c : "unknown";
         }
         catch (JsonException) { return "unknown"; }
     }
 
-    private static Caller? Identify(NamedPipeServerStream s)
+    /// <summary>Who is on the other end, from Windows: (caller, null) or (null, reason).</summary>
+    private static (Caller?, string?) Identify(NamedPipeServerStream s)
     {
         IntPtr h = s.SafePipeHandle.DangerousGetHandle();
-        if (!PipeNative.GetNamedPipeClientProcessId(h, out uint pid)) return null;
+        if (PipeNative.IsRemoteClient(h)) return (null, "remote client");
+        if (!PipeNative.GetNamedPipeClientProcessId(h, out uint pid)) return (null, "no client process id (" + Marshal.GetLastWin32Error() + ")");
         PipeNative.GetNamedPipeClientSessionId(h, out uint session);
-        Caller? c = null;
+        var user = PipeNative.ProcessUser(pid);
+        if (user is null) return (null, "client process token not readable (" + Marshal.GetLastWin32Error() + ")");
+
+        // cross-check with impersonation when the client allows identification; a different account = refuse
+        string check;
         try
         {
+            string? impSid = null;
             s.RunAsClient(() =>
             {
                 using var id = WindowsIdentity.GetCurrent(TokenAccessLevels.Query);
-                // Anonymous (or no impersonation allowed by the client) gives no usable user: refuse
-                if (id.User is null || id.IsAnonymous || id.ImpersonationLevel == TokenImpersonationLevel.Anonymous) return;
-                c = new Caller(id.User.Value, id.Name, pid, session, PipeNative.ProcessPath(pid), id.ImpersonationLevel.ToString());
+                impSid = id.User?.Value;
             });
+            if (impSid is null) check = "impersonation: no user";
+            else if (impSid == user.Value.Sid) check = "impersonation: same account";
+            else if (impSid == "S-1-5-7") return (null, "caller hid its identity (anonymous)");
+            else if (impSid == OwnSid) check = "impersonation: not in effect";   // the service's own token came back
+            else return (null, "impersonated account differs from the client process");
         }
-        catch (Exception) { return null; }
-        return c;
+        catch (Exception e) { check = "impersonation: " + e.GetType().Name + ": " + e.Message; }
+
+        return (new Caller(user.Value.Sid, user.Value.Name, pid, session, PipeNative.ProcessPath(pid), check), null);
     }
 
-    private object Run(string cmd, Caller who)
+    private JsonObject Run(string cmd, Caller who)
     {
         switch (cmd)
         {
             case "hello":
-                return new { ok = true, service = "ItInvAgentP0", version = typeof(PipeServer).Assembly.GetName().Version?.ToString(), runsAs = WindowsIdentity.GetCurrent().Name, time = DateTime.Now };
+                return new JsonObject
+                {
+                    ["ok"] = true, ["service"] = "ItInvAgentP0",
+                    ["version"] = typeof(PipeServer).Assembly.GetName().Version?.ToString(),
+                    ["runsAs"] = WindowsIdentity.GetCurrent().Name,
+                    ["memoryMb"] = Math.Round(Environment.WorkingSet / 1048576.0, 1),
+                    ["time"] = DateTime.Now.ToString("s"),
+                };
             case "whoami":
-                return new { ok = true, caller = who };
+                return new JsonObject
+                {
+                    ["ok"] = true,
+                    ["caller"] = new JsonObject
+                    {
+                        ["Sid"] = who.Sid, ["Name"] = who.Name, ["Pid"] = who.Pid, ["Session"] = who.Session,
+                        ["Exe"] = who.Exe, ["Check"] = who.Check,
+                    },
+                };
             case "sync":
                 // P0: not connected to any inventory server; this only proves the round trip
-                return new { ok = true, message = "Sync requested (P0 test: no server is connected)." };
+                return new JsonObject { ["ok"] = true, ["message"] = "Sync requested (P0 test: no server is connected)." };
             case "flushdns":
-                if (!Allow(who, "flushdns", TimeSpan.FromSeconds(10))) return new { ok = false, error = "Please wait a few seconds before trying again." };
+                if (!Allow(who, "flushdns", TimeSpan.FromSeconds(10))) return Fail("Please wait a few seconds before trying again.");
                 bool done = DnsFlushResolverCache();
-                return new { ok = done, message = done ? "DNS cache cleared." : "Windows refused to clear the DNS cache." };
+                return new JsonObject { ["ok"] = done, ["message"] = done ? "DNS cache cleared." : "Windows refused to clear the DNS cache." };
             default:
-                return new { ok = false, error = "unknown command" };
+                return Fail("unknown command");
         }
     }
 

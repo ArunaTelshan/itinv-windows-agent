@@ -1,7 +1,9 @@
 using System.IO.Pipes;
 using System.Runtime.InteropServices;
 using System.Security.Principal;
+using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using Microsoft.UI.Xaml;
 
 namespace ItInv.P0.App;
@@ -57,14 +59,22 @@ public sealed partial class MainWindow : Window
                     return (false, "The pipe is not served by the installed service: " + (exe == "" ? "unknown program" : exe), "");
                 server = "Service: " + exe;
             }
-            await Ipc.WriteLineAsync(c, new { cmd }, cts.Token);
-            var line = await Ipc.ReadLineAsync(c, cts.Token) ?? "";
+            await Ipc.WriteLineAsync(c, new JsonObject { ["cmd"] = cmd }, cts.Token);
+            var line = await Ipc.ReadLineAsync(c, cts.Token);
+            if (line is null) return (false, "The service closed the connection without an answer.", server);
             using var doc = JsonDocument.Parse(line);
             bool ok = doc.RootElement.TryGetProperty("ok", out var v) && v.ValueKind == JsonValueKind.True;
-            var pretty = JsonSerializer.Serialize(doc.RootElement, new JsonSerializerOptions { WriteIndented = true });
-            return (ok, pretty, server);
+            return (ok, Pretty(doc.RootElement), server);
         }
         catch (TimeoutException) { return (false, "The service is not running.", ""); }
         catch (Exception ex) { return (false, ex.GetType().Name + ": " + ex.Message, ""); }
+    }
+
+    /// <summary>Indented JSON without reflection (works with Native AOT).</summary>
+    private static string Pretty(JsonElement e)
+    {
+        using var ms = new MemoryStream();
+        using (var w = new Utf8JsonWriter(ms, new JsonWriterOptions { Indented = true })) e.WriteTo(w);
+        return Encoding.UTF8.GetString(ms.ToArray());
     }
 }

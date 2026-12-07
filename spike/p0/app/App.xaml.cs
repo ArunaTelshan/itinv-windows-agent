@@ -13,15 +13,24 @@ public partial class App : Application
 
     public App()
     {
-        InitializeComponent();
+        // P0: any crash is written to %LOCALAPPDATA%\ItInvAgentP0\error.txt so a failed start can be diagnosed
+        Log.Step("start " + Environment.ProcessPath);
+        AppDomain.CurrentDomain.UnhandledException +=(_, e) => Log.Error("unhandled (domain)", e.ExceptionObject as Exception);
+        TaskScheduler.UnobservedTaskException += (_, e) => Log.Error("unobserved task", e.Exception);
+        UnhandledException += (_, e) => Log.Error("unhandled (xaml): " + e.Message, e.Exception);
+        try { InitializeComponent(); }
+        catch (Exception e) { Log.Error("InitializeComponent", e); throw; }
     }
 
     protected override void OnLaunched(LaunchActivatedEventArgs args)
     {
         // --tray: started at sign-in, so only the tray icon shows; otherwise the window opens too
         bool trayOnly = Environment.GetCommandLineArgs().Any(a => a.Equals("--tray", StringComparison.OrdinalIgnoreCase));
-        _window = new MainWindow();
-        CreateTray();
+        Log.Step("launched" + (trayOnly ? " --tray" : ""));
+        try { _window = new MainWindow(); Log.Step("window created"); }
+        catch (Exception e) { Log.Error("MainWindow", e); throw; }
+        try { CreateTray(); Log.Step("tray created"); }
+        catch (Exception e) { Log.Error("tray", e); }   // the window still works without the tray
         if (!trayOnly) ShowWindow();
         StartupTime.Record(trayOnly ? "tray" : "window");
     }
@@ -69,6 +78,27 @@ public sealed class Relay(Action run) : System.Windows.Input.ICommand
     public event EventHandler? CanExecuteChanged { add { } remove { } }
     public bool CanExecute(object? parameter) => true;
     public void Execute(object? parameter) => run();
+}
+
+/// <summary>P0 diagnostics: start-up steps and errors in %LOCALAPPDATA%\ItInvAgentP0\error.txt.</summary>
+public static class Log
+{
+    private static string File_ => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ItInvAgentP0", "error.txt");
+
+    public static void Step(string what) => Write($"{DateTime.Now:s} {what}");
+
+    public static void Error(string where, Exception? e) => Write($"{DateTime.Now:s} ERROR {where}: {e}");
+
+    private static void Write(string line)
+    {
+        try
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(File_)!);
+            File.AppendAllText(File_, line + Environment.NewLine);
+        }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+    }
 }
 
 /// <summary>P0 measurement: process start to UI ready, written to %LOCALAPPDATA%\ItInvAgentP0\startup.txt.</summary>
