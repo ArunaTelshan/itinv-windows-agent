@@ -1,0 +1,9 @@
+{
+    "manifest":  "{\"format\":\"itinv-agent-code-1\",\"product\":\"it-inventory-agent\",\"version\":\"1.50.0\",\"sha256\":\"78cd97bca3ac6a9ac04160c2ec576ed6f2040c8f766f0fc9ceefc4f77e34f491\",\"size\":498234,\"signed\":\"2026-12-07T16:42:28Z\"}",
+    "sigs":  [
+                 {
+                     "key":  "1c0842e793eb3b71b601cd70958ea7ed800bbb19d2700659bb7991d732bdf46f",
+                     "sig":  "CeKIEEsd4trDJ4eSjSvS35RS+4ogOzFk+mGk32CjXuZ7Z1Vm4DqIuSuCtItflm0sXhmA+g+rfvSFxU+MFDNe1cP2gH7SVa28SgyU2YD0TVnBVdMu4B/43txSLxV4dgL3a7busb1iixvVtoR5BKzbWEzhYYhpB1MKXQL7a7uhQkivsEpOqB14O4b3+YN6rdkwGh2plOJAmRIxZjyJn1KceCNbIcL1f1eE1rJDC7ANC8xyn6XCuj4jyoplQaL0O+ogYmKjKaqG+byOn+x48lu7ICA91hxrMZtTcMmgPCed0dXIvoOd+sRHi078HMGdyMoeKhtJCuGsMCoDtA1PpkmJiJmlWdJHqxkONciBQSZf+s6+8cTLB6fPYVHHUYp76N2vbaG2wdvNpxUHh+s8suvH0CeRz8b9a/1sZfTiufU8jpdL1ZTKoviiVY3REFPKBfP1aNTe5uB56cIGAF12yrV6b2GB+EOIeseBJOfB6cfkbr06cz1qSk9OLZtOl1n9U0WA"
+                 }
+             ]
+}

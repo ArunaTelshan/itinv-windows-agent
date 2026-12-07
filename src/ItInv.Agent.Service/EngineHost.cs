@@ -1,0 +1,203 @@
+using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
+using Microsoft.Win32;
+
+namespace ItInv.Agent.Service;
+
+/// <summary>
+/// Looks after the PowerShell engine:
+///  1. takes the installer's server address and enrolment token out of the registry into the service's own
+///     folder (SYSTEM / administrators only), so they don't stay readable by every user;
+///  2. finds the installed agent - or, when there is none, installs it with the engine template's -Setup
+///     (it fetches the current publisher-signed agent from the server and checks it itself);
+///  3. runs "sync now" for the desktop app.
+/// The agent's own scheduled tasks keep doing the regular work for now (P1b moves them into this service).
+/// </summary>
+public sealed partial class EngineHost(ILogger<EngineHost> log) : BackgroundService
+{
+    private static readonly TimeSpan[] Backoff = [TimeSpan.FromMinutes(5), TimeSpan.FromMinutes(15), TimeSpan.FromHours(1), TimeSpan.FromHours(6)];
+    private readonly object _gate = new();
+    private DateTime _nextSetup = DateTime.MinValue;
+    private DateTime _lastSync = DateTime.MinValue;
+    private int _fails;
+    private bool _syncing;
+
+    public string State { get; private set; } = "starting";
+    public string? LastError { get; private set; }
+    public DateTime? LastSetup { get; private set; }
+    public DateTime? LastSync { get; private set; }
+    public string? LastSyncResult { get; private set; }
+    public Engine.Installed? Agent { get; private set; }
+
+    protected override async Task ExecuteAsync(CancellationToken ct)
+    {
+        try { Paths.EnsureDataDir(); }
+        catch (Exception e) { log.LogError(e, "Could not prepare {Dir}", Paths.DataDir); }
+        while (!ct.IsCancellationRequested)
+        {
+            try { await Tick(ct); }
+            catch (OperationCanceledException) { break; }
+            catch (Exception e) { log.LogError(e, "Engine check failed"); }
+            try { await Task.Delay(TimeSpan.FromMinutes(5), ct); } catch (OperationCanceledException) { break; }
+        }
+    }
+
+    private async Task Tick(CancellationToken ct)
+    {
+        TakeSetupFromRegistry();
+        var found = Engine.Find();
+        if (found is not null)
+        {
+            if (Agent?.Dir != found.Dir) log.LogInformation("Agent v{Version} found in {Dir}", found.Version, found.Dir);
+            Agent = found;
+            if (Engine.ReadString(Paths.AgentFile, "dir") != found.Dir)
+                WriteJson(Paths.AgentFile, new JsonObject { ["dir"] = found.Dir, ["found"] = DateTime.Now.ToString("s") });
+            State = "installed";
+            return;
+        }
+        Agent = null;
+        if (!File.Exists(Paths.SetupFile)) { State = "not-configured"; return; }
+        if (!File.Exists(Paths.EngineTemplate)) { State = "failed"; LastError = "The engine is missing from the installation folder; repair the installation."; return; }
+        if (DateTime.UtcNow < _nextSetup) return;
+
+        State = "installing";
+        LastSetup = DateTime.Now;
+        log.LogInformation("No agent installed: running the setup");
+        var r = await Engine.RunAsync(Paths.EngineTemplate, ["-Setup", Paths.SetupFile, "-Quiet", "-NoPause"], TimeSpan.FromMinutes(15), ct);
+        bool ok = r.ExitCode == 0 && Engine.ReadString(Paths.SetupResult, "dir") is string d && Engine.IsAgentDir(d);
+        if (ok)
+        {
+            _fails = 0;
+            LastError = null;
+            Agent = Engine.Find();
+            State = Agent is null ? "failed" : "installed";
+            log.LogInformation("Setup finished: agent v{Version} in {Dir}", Agent?.Version, Agent?.Dir);
+        }
+        else
+        {
+            LastError = r.TimedOut ? "The setup did not finish in 15 minutes." : LastLogError() ?? LastLine(r.Output) ?? ("The setup ended with exit code " + r.ExitCode + ".");
+            _nextSetup = DateTime.UtcNow + Backoff[Math.Min(_fails, Backoff.Length - 1)];
+            _fails++;
+            State = "failed";
+            log.LogWarning("Setup failed (try {Try}, next at {Next:t}): {Error}", _fails, _nextSetup.ToLocalTime(), LastError);
+        }
+    }
+
+    /// <summary>
+    /// The installer writes SERVERURL / ENROLLTOKEN to HKLM (readable by users), so they are moved at once into
+    /// setup.json in the service's own folder and deleted from the registry. A new install or repair that passes
+    /// new values replaces the old ones.
+    /// </summary>
+    private void TakeSetupFromRegistry()
+    {
+        using var key = Registry.LocalMachine.OpenSubKey(Paths.SetupRegKey, writable: false);
+        if (key is null) return;
+        var servers = ServerList(key.GetValue("ServerUrl") as string);
+        var token = (key.GetValue("EnrollToken") as string)?.Trim() ?? "";
+        if (servers.Count > 0 || token != "")
+        {
+            // a value not given now is kept from the earlier setup
+            var old = File.Exists(Paths.SetupFile) ? JsonNode.Parse(File.ReadAllText(Paths.SetupFile)) as JsonObject : null;
+            var list = new JsonArray();
+            foreach (var s in servers.Count > 0 ? servers : (old?["servers"] as JsonArray ?? []).Select(n => n?.GetValue<string>() ?? "").Where(x => x != "").ToList()) list.Add(s);
+            WriteJson(Paths.SetupFile, new JsonObject
+            {
+                ["servers"] = list,
+                ["enrol"] = token != "" ? token : old?["enrol"]?.GetValue<string>() ?? "",
+                ["from"] = "installer",
+                ["at"] = DateTime.Now.ToString("s"),
+            });
+            _nextSetup = DateTime.MinValue;
+            _fails = 0;
+            log.LogInformation("Took the installer's setup values ({Count} server address(es), enrolment token {Token})", list.Count, token != "" ? "given" : "kept");
+        }
+        try { Registry.LocalMachine.DeleteSubKeyTree(Paths.SetupRegKey, throwOnMissingSubKey: false); }
+        catch (Exception e) { log.LogWarning(e, "Could not remove the installer's setup values from the registry"); }
+    }
+
+    [GeneratedRegex(@"[\s;,]+")]
+    private static partial Regex Separators();
+
+    /// <summary>Server addresses from the installer: http(s) URLs only, each ending with '/'.</summary>
+    public static List<string> ServerList(string? raw)
+    {
+        var list = new List<string>();
+        foreach (var part in Separators().Split(raw ?? ""))
+        {
+            if (!Uri.TryCreate(part, UriKind.Absolute, out var u) || (u.Scheme != Uri.UriSchemeHttps && u.Scheme != Uri.UriSchemeHttp)) continue;
+            if (!string.IsNullOrEmpty(u.UserInfo) || !string.IsNullOrEmpty(u.Query) || !string.IsNullOrEmpty(u.Fragment)) continue;
+            var s = u.GetLeftPart(UriPartial.Path);
+            if (!s.EndsWith('/')) s += "/";
+            if (!list.Contains(s, StringComparer.OrdinalIgnoreCase)) list.Add(s);
+        }
+        return list;
+    }
+
+    /// <summary>
+    /// "Sync now" from the desktop app: a check-in of the installed agent (the same as its "check in now" wake),
+    /// at most once a minute for the whole PC. Returns a message for the person.
+    /// </summary>
+    public (bool ok, string message) Sync()
+    {
+        var agent = Agent;
+        if (agent is null) return (false, State == "installing" ? "The agent is still being installed." : "The agent is not installed yet.");
+        lock (_gate)
+        {
+            if (_syncing) return (true, "A sync is already running.");
+            if (DateTime.UtcNow - _lastSync < TimeSpan.FromMinutes(1)) return (false, "A sync ran less than a minute ago. Please wait a moment.");
+            _syncing = true;
+            _lastSync = DateTime.UtcNow;
+        }
+        LastSync = DateTime.Now;
+        LastSyncResult = "running";
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                var r = await Engine.RunAsync(agent.Script, ["-CheckIn", "-Wake", "-Quiet"], TimeSpan.FromMinutes(30), CancellationToken.None);
+                LastSyncResult = r.ExitCode == 0 ? "ok" : r.TimedOut ? "timed out" : "failed (exit " + r.ExitCode + ")";
+                log.LogInformation("Sync finished: {Result}", LastSyncResult);
+            }
+            catch (Exception e) { LastSyncResult = "failed"; log.LogWarning(e, "Sync failed"); }
+            finally { lock (_gate) _syncing = false; }
+        });
+        return (true, "Sync started: the policies are checked with the server now.");
+    }
+
+    public JsonObject Status() => new()
+    {
+        ["state"] = State,
+        ["agentDir"] = Agent?.Dir,
+        ["agentVersion"] = Agent?.Version,
+        ["engineTemplate"] = File.Exists(Paths.EngineTemplate),
+        ["lastError"] = LastError,
+        ["lastSetup"] = LastSetup?.ToString("s"),
+        ["lastSync"] = LastSync?.ToString("s"),
+        ["lastSyncResult"] = LastSyncResult,
+    };
+
+    /// <summary>The setup's last ERROR line from its log (logs\agent.log next to setup.json), without the time stamp.</summary>
+    private static string? LastLogError()
+    {
+        try
+        {
+            var f = Path.Combine(Paths.DataDir, "logs", "agent.log");
+            if (!File.Exists(f)) return null;
+            var line = File.ReadLines(f).LastOrDefault(l => l.Contains(" ERROR ", StringComparison.Ordinal));
+            if (line is null) return null;
+            int i = line.IndexOf(" ERROR ", StringComparison.Ordinal);
+            return line[(i + 7)..].Trim();
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return null; }
+    }
+
+    private static string? LastLine(string output) =>
+        output.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).LastOrDefault();
+
+    private static void WriteJson(string file, JsonObject value)
+    {
+        var tmp = file + ".tmp";
+        File.WriteAllText(tmp, value.ToJsonString());
+        File.Move(tmp, file, overwrite: true);
+    }
+}

@@ -1,0 +1,75 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:util="http://wixtoolset.org/schemas/v4/wxs/util">
+
+  <!--
+    IT Inventory Agent: the Windows service and the PowerShell engine.
+
+    Install:    msiexec /i itinv-agent-<version>-x64.msi /qn SERVERURL=https://inventory.example.com/ ENROLLTOKEN=enr-...
+    Upgrade:    run the newer MSI (no properties needed; the PC keeps its enrolment)
+    Uninstall:  msiexec /x {product code} /qn                (removes the agent too)
+                msiexec /x {product code} /qn KEEPAGENT=1    (removes only the service; the agent's own tasks stay)
+  -->
+  <Package Name="IT Inventory Agent"
+           Manufacturer="IT Inventory Agent contributors"
+           Version="$(var.ProductVersion)"
+           UpgradeCode="B7C1E2A4-3F58-4D9B-8E21-6A0C4F7D2B91"
+           Scope="perMachine"
+           Compressed="yes">
+
+    <MajorUpgrade DowngradeErrorMessage="A newer version of [ProductName] is already installed." />
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+
+    <!-- given on the command line; the service moves them out of the registry into its own folder at once -->
+    <Property Id="SERVERURL" Secure="yes" />
+    <Property Id="ENROLLTOKEN" Secure="yes" Hidden="yes" />
+    <Property Id="KEEPAGENT" Secure="yes" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/ArunaTelshan/itinv-windows-agent" />
+    <Property Id="ARPNOMODIFY" Value="1" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="IT Inventory Agent">
+        <Directory Id="ENGINEDIR" Name="engine" />
+      </Directory>
+    </StandardDirectory>
+
+    <ComponentGroup Id="ServiceFiles" Directory="INSTALLFOLDER">
+      <Component Id="ServiceExe">
+        <File Id="ServiceExe" Source="$(var.ServiceDir)\ItInv.Agent.Service.exe" KeyPath="yes" />
+        <ServiceInstall Id="Svc" Name="ItInvAgent" DisplayName="IT Inventory Agent"
+                        Description="Installs and looks after the IT Inventory device agent, and answers the desktop app on this PC."
+                        Type="ownProcess" Start="auto" ErrorControl="normal" Account="LocalSystem" Vital="yes">
+          <util:ServiceConfig FirstFailureActionType="restart" SecondFailureActionType="restart"
+                              ThirdFailureActionType="restart" RestartServiceDelayInSeconds="30" ResetPeriodInDays="1" />
+        </ServiceInstall>
+        <ServiceControl Id="SvcCtl" Name="ItInvAgent" Start="install" Stop="both" Remove="uninstall" Wait="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <!-- the publisher's engine template and its signature (the service runs it only to install the agent) -->
+    <ComponentGroup Id="EngineFiles" Directory="ENGINEDIR">
+      <Files Include="$(var.EngineDir)\**" />
+    </ComponentGroup>
+
+    <!-- only when SERVERURL or ENROLLTOKEN was given; the service deletes the key once it has taken the values -->
+    <Component Id="SetupValues" Directory="INSTALLFOLDER" Condition="SERVERURL OR ENROLLTOKEN" Transitive="yes">
+      <RegistryKey Root="HKLM" Key="SOFTWARE\IT Inventory Agent\Setup">
+        <RegistryValue Name="ServerUrl" Value="[SERVERURL]" Type="string" KeyPath="yes" />
+        <RegistryValue Name="EnrollToken" Value="[ENROLLTOKEN]" Type="string" />
+      </RegistryKey>
+    </Component>
+
+    <!-- full uninstall (not an upgrade): the agent removes itself, unless KEEPAGENT=1 -->
+    <CustomAction Id="RemoveAgent" FileRef="ServiceExe" ExeCommand="--remove-agent"
+                  Execute="deferred" Impersonate="no" Return="ignore" />
+    <InstallExecuteSequence>
+      <Custom Action="RemoveAgent" Before="RemoveFiles"
+              Condition="REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE AND NOT KEEPAGENT" />
+    </InstallExecuteSequence>
+
+    <Feature Id="Main">
+      <ComponentGroupRef Id="ServiceFiles" />
+      <ComponentGroupRef Id="EngineFiles" />
+      <ComponentRef Id="SetupValues" />
+    </Feature>
+  </Package>
+</Wix>

@@ -1,0 +1,87 @@
+# Build the service (Native AOT) and the MSI for x64 and arm64.
+# A tag vX.Y.Z also publishes a GitHub release with both MSIs and their SHA-256 sums.
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*.*.*"]
+    paths: ["src/**", "installer/**", "engine/**", ".github/workflows/build.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x64, arm64]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73  # v6.1.0
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: Version
+        shell: pwsh
+        run: |
+          $v = if ('${{ github.ref_type }}' -eq 'tag') { '${{ github.ref_name }}'.TrimStart('v') } else { '0.1.${{ github.run_number }}' }
+          if ($v -notmatch '^\d+\.\d+\.\d+$') { throw "bad version $v" }
+          "VERSION=$v" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Check the engine against its publisher signature
+        shell: pwsh
+        run: |
+          $bytes = [IO.File]::ReadAllBytes('engine/agent-template.ps1')
+          if (@($bytes | Where-Object { $_ -gt 127 }).Count) { throw 'engine is not ASCII' }
+          $sha = -join ([Security.Cryptography.SHA256]::Create().ComputeHash($bytes) | ForEach-Object { $_.ToString('x2') })
+          $m = (Get-Content engine/agent-template.sig.json -Raw | ConvertFrom-Json).manifest | ConvertFrom-Json
+          if ($m.sha256 -ne $sha) { throw "engine/agent-template.ps1 does not match its signature ($sha vs $($m.sha256))" }
+          if ((Get-Content engine/VERSION -Raw).Trim() -ne $m.version) { throw 'engine/VERSION differs from the signed version' }
+          "Engine v$($m.version), sha256 $sha" | Out-File $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+
+      - name: Publish the service (Native AOT)
+        shell: pwsh
+        run: dotnet publish src/ItInv.Agent.Service -c Release -r win-${{ matrix.arch }} -p:Version=$env:VERSION -p:DebugType=none -o out/service
+
+      - name: Build the MSI
+        shell: pwsh
+        run: dotnet build installer -c Release -p:InstallerPlatform=${{ matrix.arch }} -p:ProductVersion=$env:VERSION -p:ServiceDir="$PWD\out\service" -o out/msi
+
+      - name: Sizes
+        shell: pwsh
+        run: |
+          $msi = Get-Item out/msi/*.msi
+          "| ${{ matrix.arch }} | service $('{0:N1} MB' -f ((Get-Item out/service/ItInv.Agent.Service.exe).Length / 1MB)) | $($msi.Name) $('{0:N1} MB' -f ($msi.Length / 1MB)) |" |
+            Out-File $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: itinv-agent-${{ matrix.arch }}
+          path: out/msi/*.msi
+          retention-days: 30
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd dist
+          sha256sum *.msi > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          gh release create "${{ github.ref_name }}" *.msi SHA256SUMS.txt --repo "${{ github.repository }}" \
+            --title "${{ github.ref_name }}" --notes "Unsigned build from ${{ github.sha }}. Check the files against SHA256SUMS.txt."

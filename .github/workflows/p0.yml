@@ -2,10 +2,7 @@
 name: p0-spike
 
 on:
-  push:
-    branches: [main]
-    paths: ["spike/p0/**", ".github/workflows/p0.yml"]
-  workflow_dispatch:
+  workflow_dispatch:   # P0 is done; run by hand only
 
 permissions:
   contents: read

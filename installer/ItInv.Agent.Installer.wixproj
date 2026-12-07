@@ -1,0 +1,12 @@
+<Project Sdk="WixToolset.Sdk/5.0.2">
+  <!-- WiX v5 (MS-RL, no maintenance-fee EULA). Decided 2026-12-07; revisit when v5 stops getting fixes. -->
+  <PropertyGroup>
+    <ProductVersion Condition="'$(ProductVersion)' == ''">0.1.0</ProductVersion>
+    <OutputName>itinv-agent-$(ProductVersion)-$(InstallerPlatform)</OutputName>
+    <EngineDir Condition="'$(EngineDir)' == ''">$(MSBuildThisFileDirectory)..\engine</EngineDir>
+    <DefineConstants>ProductVersion=$(ProductVersion);ServiceDir=$(ServiceDir);EngineDir=$(EngineDir)</DefineConstants>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="WixToolset.Util.wixext" Version="5.0.2" />
+  </ItemGroup>
+</Project>
