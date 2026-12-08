@@ -6146,20 +6146,32 @@ function Show-DcBlockedNotices([hashtable]$St, $Dc, $Devs) {
 
 function Get-AgentFileHash { return (Try-Get { (Get-FileHash -LiteralPath $Installed -Algorithm SHA256 -ErrorAction Stop).Hash }) }
 
-# $true when no standard user / Everyone / Authenticated Users / Interactive may write the folder or agent.ps1
-function Test-AgentAcl {
-    $bad = @('S-1-5-32-545', 'S-1-1-0', 'S-1-5-11', 'S-1-5-4')
-    $mask = 0xD0046   # WriteData, AppendData, DeleteSubdirectoriesAndFiles, Delete, ChangePermissions, TakeOwnership
+# Accounts other than SYSTEM / Administrators / TrustedInstaller that may change the folder or agent.ps1
+# (any group or single user account), and whether the owner is someone else. Such an account could
+# change the script that runs as SYSTEM.
+function Get-AgentAclProblems {
+    $trusted = @('S-1-5-18', 'S-1-5-32-544', 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')
+    # WriteData, AppendData, WriteEA, DeleteChild, WriteAttributes, Delete, WRITE_DAC, WRITE_OWNER, GENERIC_ALL, GENERIC_WRITE
+    $mask = 0x500D0156
+    $sids = @(); $owner = $false
     foreach ($p in @($Cfg.Dir, $Installed)) {
         $acl = Try-Get { Get-Acl -LiteralPath $p -ErrorAction Stop }
         if (-not $acl) { continue }
-        foreach ($r in @($acl.Access)) {
+        $o = [string](Try-Get { $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value })
+        if ($o -and $trusted -notcontains $o) { $owner = $true }
+        foreach ($r in @($acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]))) {
             if ([string]$r.AccessControlType -ne 'Allow') { continue }
-            $sid = [string](Try-Get { $r.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value })
-            if ($bad -contains $sid -and ([int]$r.FileSystemRights -band $mask)) { return $false }
+            $sid = [string]$r.IdentityReference.Value
+            if ($trusted -notcontains $sid -and ([long][int]$r.FileSystemRights -band $mask) -and $sids -notcontains $sid) { $sids += $sid }
         }
     }
-    return $true
+    return @{ sids = $sids; owner = $owner }
+}
+
+# $true when only SYSTEM / Administrators may change the agent folder and agent.ps1
+function Test-AgentAcl {
+    $p = Get-AgentAclProblems
+    return (-not $p.owner -and $p.sids.Count -eq 0)
 }
 
 function Test-AgentTasks {
@@ -6202,14 +6214,19 @@ function Invoke-AgentHealth([switch]$Force) {
     $h['tasks'] = (Test-AgentTasks).state
 
     # 2. folder permissions
-    if (Test-AgentAcl) { $h['acl'] = 'ok' }
+    $ap = Get-AgentAclProblems
+    if (-not $ap.owner -and $ap.sids.Count -eq 0) { $h['acl'] = 'ok' }
     else {
+        $who = @($ap.sids | ForEach-Object { $s = $_; $n = Try-Get { ([Security.Principal.SecurityIdentifier]$s).Translate([Security.Principal.NTAccount]).Value }; if ($n) { $n } else { $s } })
+        if ($ap.owner) { $who += 'the folder owner' }
+        & icacls.exe $Cfg.Dir /setowner '*S-1-5-32-544' /C /Q 2>&1 | Out-Null
         & icacls.exe $Cfg.Dir /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' /C /Q 2>&1 | Out-Null
-        & icacls.exe $Cfg.Dir /remove:g '*S-1-5-32-545' '*S-1-1-0' '*S-1-5-11' '*S-1-5-4' /C /Q 2>&1 | Out-Null
+        foreach ($s in @($ap.sids) + @('S-1-5-32-545', 'S-1-1-0', 'S-1-5-11', 'S-1-5-4')) { & icacls.exe $Cfg.Dir /remove:g ('*' + $s) /C /Q 2>&1 | Out-Null }
+        & icacls.exe $Installed /setowner '*S-1-5-32-544' /C /Q 2>&1 | Out-Null
         & icacls.exe $Installed /reset /C /Q 2>&1 | Out-Null
         try { Set-LogAccess } catch { }
-        if (Test-AgentAcl) { $h['acl'] = 'repaired'; Add-HealthEvent $h 'acl_repaired' 'standard users could write to the agent folder - permissions reset to SYSTEM and Administrators only' }
-        else { $h['acl'] = 'failed'; Add-HealthEvent $h 'acl_failed' 'standard users can write to the agent folder and the permissions could not be reset' }
+        if (Test-AgentAcl) { $h['acl'] = 'repaired'; Add-HealthEvent $h 'acl_repaired' ('other accounts could change the agent folder ({0}) - permissions reset to SYSTEM and Administrators only' -f ($who -join ', ')) }
+        else { $h['acl'] = 'failed'; Add-HealthEvent $h 'acl_failed' ('other accounts can change the agent folder ({0}) and the permissions could not be reset' -f ($who -join ', ')) }
     }
 
     # 3. the agent's own script: changed outside a signed update -> the publisher-signed copy again
@@ -8000,6 +8017,7 @@ function Install-Agent {
     # before anything is written into it, so the files simply inherit it.
     & icacls.exe $Cfg.Dir /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' /C /Q | Out-Null
     if ($LASTEXITCODE -ne 0) { throw ('Could not set the permissions of {0} (icacls exit code {1}).' -f $Cfg.Dir, $LASTEXITCODE) }
+    & icacls.exe $Cfg.Dir /setowner '*S-1-5-32-544' /C /Q 2>&1 | Out-Null
     Set-LogAccess
     if ($source) {
         Set-Content -Path $Installed -Value $source -Encoding UTF8

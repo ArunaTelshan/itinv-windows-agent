@@ -61,6 +61,30 @@ public static partial class Engine
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or SystemException) { return false; }
     }
 
+    /// <summary>
+    /// An agent folder in ProgramData that this service refuses to run because accounts other than SYSTEM and
+    /// administrators can change it (or it is owned by someone else). Null if there is none.
+    /// </summary>
+    public static string? FindUntrusted()
+    {
+        try
+        {
+            var pd = Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData);
+            foreach (var dir in Directory.EnumerateDirectories(pd))
+            {
+                try
+                {
+                    var script = Path.Combine(dir, "agent.ps1");
+                    if (File.Exists(script) && File.Exists(Path.Combine(dir, "task.txt")) && !IsAgentDir(dir)
+                        && Head(script).Contains("# INVENTORY-AGENT", StringComparison.Ordinal)) return dir;
+                }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+            }
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+        return null;
+    }
+
     private const FileSystemRights Changes = FileSystemRights.WriteData | FileSystemRights.AppendData | FileSystemRights.WriteExtendedAttributes
         | FileSystemRights.WriteAttributes | FileSystemRights.Delete | FileSystemRights.DeleteSubdirectoriesAndFiles
         | FileSystemRights.ChangePermissions | FileSystemRights.TakeOwnership;

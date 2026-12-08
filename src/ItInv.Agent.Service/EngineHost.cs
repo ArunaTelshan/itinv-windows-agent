@@ -56,6 +56,16 @@ public sealed partial class EngineHost(ILogger<EngineHost> log) : BackgroundServ
             return;
         }
         Agent = null;
+        if (Engine.FindUntrusted() is string unsafeDir)
+        {
+            // never run it, and never install a second agent next to it
+            if (State != "agent-not-trusted") log.LogWarning("The agent in {Dir} can be changed by accounts other than SYSTEM and administrators, so it is not run", unsafeDir);
+            State = "agent-not-trusted";
+            LastError = "The agent in " + unsafeDir + " can be changed by accounts other than SYSTEM and administrators, so this service won't run it. "
+                + "Agent 1.50.1 and later repair this themselves within an hour; or reset the folder's permissions to SYSTEM and Administrators only.";
+            return;
+        }
+        if (State == "agent-not-trusted") LastError = null;
         if (!File.Exists(Paths.SetupFile)) { State = "not-configured"; return; }
         if (!File.Exists(Paths.EngineTemplate)) { State = "failed"; LastError = "The engine is missing from the installation folder; repair the installation."; return; }
         if (DateTime.UtcNow < _nextSetup) return;
