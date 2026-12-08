@@ -2484,7 +2484,7 @@ function Get-ResponseText($R) {
 # server leaves out the ones that did not change (agent 1.20.0). Each part stays signed
 # and is checked where it is used, as before.
 $HelloCacheFile = Join-Path $Cfg.Dir 'hello-cache.json'
-$HelloParts = @{ policy = @('policy_json', 'policy_sig'); actions = @('actions_json', 'actions_sig'); probes = @('probes'); net = @('net_json', 'net_sig'); live = @('live_json', 'live_sig'); console = @('console_json', 'console_sig', 'console_keys'); ext = @('ext_json', 'ext_sig', 'ext_keys'); scripts = @('scripts_json', 'scripts_sig'); appctl = @('appctl_json', 'appctl_sig'); web = @('web_json', 'web_sig') }
+$HelloParts = @{ policy = @('policy_json', 'policy_sig'); actions = @('actions_json', 'actions_sig'); probes = @('probes'); net = @('net_json', 'net_sig'); live = @('live_json', 'live_sig'); console = @('console_json', 'console_sig', 'console_keys'); ext = @('ext_json', 'ext_sig', 'ext_keys'); scripts = @('scripts_json', 'scripts_sig'); appctl = @('appctl_json', 'appctl_sig'); web = @('web_json', 'web_sig'); wa = @('wa_json', 'wa_sig') }
 
 function Read-HelloCache {
     return (Try-Get { Get-Content -LiteralPath $HelloCacheFile -Raw -ErrorAction Stop | ConvertFrom-Json })
@@ -2539,6 +2539,8 @@ function Find-Server {
                 $nonce = [guid]::NewGuid().ToString('N')
                 # which server list this PC has: the answer brings the current one when it differs
                 $extra = @{ 'X-Nonce' = $nonce; 'X-Servers' = (Get-Sha256Hex ((Get-SavedServers) -join "`n")).Substring(0, 16) }
+                # the Windows agent service on this PC (agent 1.53.0)
+                try { $extra['X-Agent-Service'] = Get-AgentServiceHeader } catch { }
                 if ($cache -and $cache.revs -and (Get-DeviceKey)) {
                     $extra['X-Have'] = (@($cache.revs.PSObject.Properties | ForEach-Object { $_.Name + '=' + [string]$_.Value }) -join ',')
                 }
@@ -7747,6 +7749,140 @@ function Update-BeforeRun([bool]$ForceRun, [bool]$AsCheckIn = $false) {
 # happens - an unreachable server is logged at most once an hour.
 # The Windows agent service (the MSI) is alive and runs the check-ins: it writes service.json in this
 # folder (SYSTEM / administrators only) about every minute, with its process id
+# ---- the Windows agent service (MSI, agent 1.53.0) ----
+# The inventory may roll the service out (System Settings -> Network access): the signed "wa" block names the
+# pinned installer per processor type (sha256, size). The PC downloads it from its own server, checks it and
+# installs it; the service then takes this agent over. A PC with an older service upgrades it the same way.
+# Each version is tried at most 5 times, waiting longer after each failure. Nothing is removed here.
+$SvcName = 'ItInvAgent'
+$SvcDir  = Join-Path $Cfg.Dir 'msi'
+
+# The installed service: @{ version; running } or $null
+function Get-AgentServiceInfo {
+    $s = Try-Get { Get-Service -Name $SvcName -ErrorAction Stop }
+    if (-not $s) { return $null }
+    $ver = ''   # the MSI's version, from its Settings -> Apps entry
+    foreach ($k in @(Try-Get { Get-ChildItem -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall' -ErrorAction Stop } @())) {
+        $p = Try-Get { Get-ItemProperty -LiteralPath $k.PSPath -ErrorAction Stop }
+        if ($p -and [string]$p.DisplayName -eq 'IT Inventory Agent' -and [string]$p.DisplayVersion -match '^(\d{1,4}\.\d{1,4}\.\d{1,6})') { $ver = $Matches[1]; break }
+    }
+    return @{ version = $ver; running = ([string]$s.Status -eq 'Running') }
+}
+
+# What the hello tells the server (X-Agent-Service): "<version>|<state>|<note>", ASCII only
+function Get-AgentServiceHeader {
+    $i = Get-AgentServiceInfo
+    $st = Read-State
+    $note = [string]$st['svc_note']
+    if ($i) { $h = '{0}|{1}|{2}' -f $i.version, $(if ($i.running) { 'running' } else { 'stopped' }), $note }
+    elseif (Test-ServiceInstalling $st) { $h = '|installing|' }
+    elseif ($note) { $h = '|failed|' + $note }
+    else { $h = '|none|' }
+    $h = $h -replace '[^\x20-\x7E]', ' '
+    return $h.Substring(0, [Math]::Min(240, $h.Length))
+}
+
+# The installer started earlier is still running (for at most an hour: a process id can be reused)
+function Test-ServiceInstalling($St) {
+    if (-not [long]$St['svc_pid'] -or ((Get-UnixNow) - [long]$St['svc_started']) -gt 3600) { return $false }
+    return [bool](Try-Get { Get-Process -Id ([int]$St['svc_pid']) -ErrorAction Stop })
+}
+
+# msiexec's result in plain words
+function Get-MsiExitText([int]$Code) {
+    switch ($Code) {
+        1603 { return 'The installer stopped with an error (1603); see msi\install.log in the agent folder.' }
+        1618 { return 'Another installation was running (1618); trying again later.' }
+        1619 { return 'The installer file could not be opened (1619).' }
+        1625 { return 'A policy on this PC does not allow installing (1625).' }
+        1638 { return 'Another version of the service is installed (1638).' }
+        default { return ('The installer stopped with code {0}.' -f $Code) }
+    }
+}
+
+function Invoke-ServiceMove {
+    $h = $Script:Hello
+    if (-not $h -or $h.auth -ne 'device' -or -not $h.wa_json) { return }
+    if ([string]$h.wa_sig -ne (Get-HmacHex (Get-SignKey) ([string]$h.wa_json))) { Write-Log 'Windows service: the rollout block was ignored - the signature does not match.' 'WARN'; return }
+    if (-not (Test-Admin)) { return }
+    $W = ConvertFrom-Json ([string]$h.wa_json)
+    $target = [string]$W.version
+    if ($target -notmatch '^\d{1,4}\.\d{1,4}\.\d{1,6}$') { return }
+    $arch = [string]$env:PROCESSOR_ARCHITEW6432; if (-not $arch) { $arch = [string]$env:PROCESSOR_ARCHITECTURE }
+    $a = switch ($arch) { 'AMD64' { 'x64' } 'ARM64' { 'arm64' } default { '' } }
+    if (-not $a -or -not $W.msi.$a) { return }
+    $sha = ([string]$W.msi.$a.sha).ToLower(); $size = [long]$W.msi.$a.size
+    if ($sha -notmatch '^[0-9a-f]{64}$' -or $size -le 0 -or $size -gt 200MB) { return }
+
+    $i = Get-AgentServiceInfo
+    $st = Read-State
+    if ($i -and $i.version -and ([version]$i.version -ge [version]$target)) {
+        if ($st['svc_note'] -or $st['svc_pid'] -or $st['svc_tries']) { Save-State @{ svc_note = $null; svc_pid = $null; svc_started = $null; svc_tries = $null; svc_next = $null; svc_for = $null } }
+        return
+    }
+    # an install started earlier: still running, or how did it end
+    if ([long]$st['svc_pid']) {
+        if (Test-ServiceInstalling $st) { return }
+        $log = Join-Path $SvcDir 'install.log'
+        $code = Try-Get { if ((Get-Content -LiteralPath $log -ErrorAction Stop | Out-String) -match 'success or error status: (\d+)') { [int]$Matches[1] } else { -1 } } -1
+        if ($code -eq 0 -or $code -eq 3010) { Save-State @{ svc_pid = $null; svc_started = $null; svc_note = $null }; return }
+        $note = $(if ($code -ge 0) { Get-MsiExitText $code } else { 'The installer ended without installing the service.' })
+        Save-State @{ svc_pid = $null; svc_started = $null; svc_note = $note }
+        Write-Log ('Windows service: {0}' -f $note) 'WARN'
+        return   # the next try waits for its time (set when this one started)
+    }
+    # a new version: start counting again, at a random moment within the spread
+    $now = Get-UnixNow
+    if ([string]$st['svc_for'] -ne $target) {
+        $wait = [int]$W.spread; if ($wait -lt 0 -or $wait -gt 240) { $wait = 0 }
+        Save-State @{ svc_for = $target; svc_tries = 0; svc_note = $null; svc_next = ($now + 60 * (Get-Random -Minimum 0 -Maximum ($wait + 1))) }
+        $st = Read-State
+    }
+    if ([int]$st['svc_tries'] -ge 5 -or $now -lt [long]$st['svc_next']) { return }
+    $tries = [int]$st['svc_tries'] + 1
+    $after = @(3600, 21600, 86400, 86400)[[Math]::Min($tries - 1, 3)]   # 1 h, 6 h, then daily
+    Save-State @{ svc_tries = $tries; svc_next = ($now + $after) }
+
+    # the installer, from this PC's own server; kept only when it is exactly the signed one
+    if (-not (Test-Path -LiteralPath $SvcDir)) { New-Item -ItemType Directory -Path $SvcDir -Force | Out-Null }
+    $msi = Join-Path $SvcDir ('itinv-agent-' + $target + '-' + $a + '.msi')
+    $have = (Test-Path -LiteralPath $msi) -and ((Try-Get { (Get-FileHash -LiteralPath $msi -Algorithm SHA256 -ErrorAction Stop).Hash.ToLower() }) -eq $sha)
+    if (-not $have) {
+        try {
+            $r = Invoke-Server ('api/agent/msi.php?arch=' + $a) 'GET' $null $Script:Base 600
+            $bytes = $r.RawContentStream.ToArray()
+        } catch { Save-State @{ svc_note = ('Could not download the installer: {0}' -f (Get-ErrorText $_).message) }; return }
+        if ($bytes.Length -ne $size -or (Get-Sha256HexBytes $bytes) -ne $sha) {
+            Save-State @{ svc_note = 'The downloaded installer did not match its fingerprint - not used.' }
+            Write-Log 'Windows service: the downloaded installer did not match its fingerprint - not used.' 'WARN'
+            return
+        }
+        foreach ($f in @(Get-ChildItem -LiteralPath $SvcDir -Filter '*.msi' -File -ErrorAction SilentlyContinue)) { Remove-Item -LiteralPath $f.FullName -Force -ErrorAction SilentlyContinue }
+        [IO.File]::WriteAllBytes($msi + '.part', $bytes)
+        Move-Item -LiteralPath ($msi + '.part') -Destination $msi -Force
+    }
+    $log = Join-Path $SvcDir 'install.log'
+    Remove-Item -LiteralPath $log -Force -ErrorAction SilentlyContinue
+    $margs = @('/i', ('"{0}"' -f $msi), '/qn', '/norestart', '/l*', ('"{0}"' -f $log))
+    Write-Log ('Windows service: installing {0} ({1}).' -f $target, $(if ($i) { 'upgrade from ' + $i.version } else { 'first install' })) 'OK'
+    $p = Start-Process -FilePath (Join-Path $env:SystemRoot 'System32\msiexec.exe') -ArgumentList $margs -PassThru -WindowStyle Hidden
+    if ($i) {
+        # an upgrade stops the service, which may have started this run: the next check-in reads the result
+        Save-State @{ svc_pid = $p.Id; svc_started = $now; svc_note = $null }
+        return
+    }
+    if (-not $p.WaitForExit(600000)) { Save-State @{ svc_pid = $p.Id; svc_started = $now; svc_note = $null }; return }
+    $code = [int]$p.ExitCode
+    if ($code -eq 0 -or $code -eq 3010) {
+        Save-State @{ svc_note = $null; svc_pid = $null }
+        Write-Log ('Windows service {0} installed; it takes the agent over now.' -f $target) 'OK'
+    } else {
+        if ($code -eq 1618) { Save-State @{ svc_tries = $tries - 1; svc_next = ($now + 900) } }
+        Save-State @{ svc_note = (Get-MsiExitText $code); svc_pid = $null }
+        Write-Log ('Windows service: {0}' -f (Get-MsiExitText $code)) 'WARN'
+    }
+}
+
 function Test-ServiceSupervisor {
     $s = Try-Get { Get-Content -LiteralPath (Join-Path $Cfg.Dir 'service.json') -Raw -ErrorAction Stop | ConvertFrom-Json }
     if (-not $s -or -not $s.checkins) { return $false }
@@ -7858,6 +7994,8 @@ function Invoke-CheckIn {
         try { $null = Invoke-AppControl } catch { Write-Log ('App control: {0}' -f (Get-InnerMessage $_)) 'WARN' }
         # Web control: browser options, the filter and its lists, the guard task (agent 1.48.0)
         try { Invoke-WebControl } catch { Write-Log ('Web control: {0}' -f (Get-InnerMessage $_)) 'WARN' }
+        # The Windows agent service, when the inventory rolls it out to this PC (agent 1.53.0)
+        try { Invoke-ServiceMove } catch { Write-Log ('Windows service: {0}' -f (Get-InnerMessage $_)) 'WARN' }
         # a local administrator's request the server block did not cover (older server)
         if (Test-Path $AcRequestFile) { try { Invoke-AcOffline -NoUrls } catch { } }
         # self-check about once an hour: tasks, folder permissions, its own script (agent 1.35.0)
