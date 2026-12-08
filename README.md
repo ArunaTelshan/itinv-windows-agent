@@ -10,7 +10,7 @@ desktop app for the person using the PC (coming), and an MSI installer. Licensed
 | Part | Folder | What it does |
 |---|---|---|
 | Engine | `engine/` | `agent-template.ps1`: the device agent (Windows PowerShell 5.1). It reports the PC's hardware, software and health to the organisation's inventory server, and applies the policies IT sets there (settings, software, local admin password, app and device control, web control). `agent-template.sig.json` is the publisher's signature over it. |
-| Service | `src/ItInv.Agent.Service` | Runs as SYSTEM. Installs the engine on first start, looks after it, and answers the desktop app on a local named pipe with a short list of fixed commands. |
+| Service | `src/ItInv.Agent.Service` | Runs as SYSTEM. Installs the engine on first start, runs its check-ins and keeps its live channel and web filter running (the engine's own scheduled tasks stay as the fallback), and answers the desktop app on a local named pipe with a short list of fixed commands. |
 | Installer | `installer/` | WiX MSI for x64 and arm64. |
 | Desktop app | (P2) | Shows this device, who it belongs to, its health and policies, with *Sync now* and help. |
 

@@ -135,6 +135,23 @@ public static partial class Engine
     private static ReadOnlyMemory<byte> TrimUtf8Bom(this Memory<byte> m) =>
         m.Length >= 3 && m.Span[0] == 0xEF && m.Span[1] == 0xBB && m.Span[2] == 0xBF ? m[3..] : m;
 
+    /// <summary>
+    /// Start a long-running part of the engine (the live channel, the web filter guard) with Windows PowerShell 5.1,
+    /// hidden, without waiting. Its output goes nowhere; it writes its own log.
+    /// </summary>
+    public static Process Start(string script, IEnumerable<string> args)
+    {
+        var psi = new ProcessStartInfo(Paths.PowerShell)
+        {
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            WorkingDirectory = Path.GetDirectoryName(script)!,
+        };
+        foreach (var a in new[] { "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", script }) psi.ArgumentList.Add(a);
+        foreach (var a in args) psi.ArgumentList.Add(a);
+        return Process.Start(psi) ?? throw new InvalidOperationException("PowerShell did not start");
+    }
+
     /// <summary>The result of one engine run.</summary>
     public sealed record RunResult(int ExitCode, bool TimedOut, string Output);
 

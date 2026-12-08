@@ -101,7 +101,8 @@ param(
     [string]$Notice,      # apply an emergency notice file (made with the kit's emergency.ps1)
     [switch]$Blocked,     # internal: App control blocked something - show the person a "Request access" notice (agent 1.39.0)
     [switch]$WebGuard,    # web control: run and watch the DNS filter (its own scheduled task, agent 1.48.0)
-    [string]$Setup        # the Windows installer (MSI): install from a setup file - server + enrolment token (agent 1.50.0)
+    [string]$Setup,       # the Windows installer (MSI): install from a setup file - server + enrolment token (agent 1.50.0)
+    [switch]$Service      # internal: a check-in started by the Windows agent service (agent 1.52.0)
 )
 
 $ErrorActionPreference = 'Stop'
@@ -1334,6 +1335,25 @@ function Invoke-UserItem($It, [string]$Id, $State) {
     return @{ status = $status; message = $msg; before = $before }
 }
 
+# A unix time as local time for the log
+function ConvertFrom-UnixTime([long]$T) { return ([DateTime]'1970-01-01').AddSeconds($T).ToLocalTime().ToString('ddd d MMM HH:mm') }
+
+# A settings pause whose time is up while no server answers (or the check-in is not due): apply the
+# settings again from the last signed policy block this PC received (agent 1.51.0)
+function Invoke-SettingsPauseEnd {
+    $pu = [long](Read-State)['settings_pause']
+    if (-not $pu -or $pu -gt (Get-UnixNow) -or -not (Test-Admin)) { return }
+    $c = Read-HelloCache
+    $part = $(if ($c -and $c.parts) { $c.parts.policy } else { $null })
+    if (-not $part -or -not $part.policy_json) { return }
+    $keep = $Script:Hello
+    try {
+        $Script:Hello = [pscustomobject]@{ auth = 'device'; policy_json = [string]$part.policy_json; policy_sig = [string]$part.policy_sig }
+        $res = Invoke-Policies
+        if ($res -and -not $res.error) { Save-State @{ policy_rev = '' } }    # the results go at the next check-in with a server
+    } finally { $Script:Hello = $keep }
+}
+
 function Invoke-Policies {
     $h = $Script:Hello
     if (-not $h -or $h.auth -ne 'device' -or $null -eq $h.policy_json) { return $null }   # older server, or not enrolled yet
@@ -1343,7 +1363,19 @@ function Invoke-Policies {
     }
     if (-not (Test-Admin)) { return [ordered]@{ error = 'not_admin' } }
     $Script:ExtApproval = $null                                     # extension approvals: checked again each run
-    $want    = @((ConvertFrom-Json ([string]$h.policy_json)).items | Where-Object { $_ })
+    $P       = ConvertFrom-Json ([string]$h.policy_json)
+    $want    = @($P.items | Where-Object { $_ })
+    # paused on this PC from the inventory (agent 1.51.0): its settings are put back until then,
+    # and applied again when the time is up (Invoke-SettingsPauseEnd when no server answers)
+    $pu = [long]$P.pause
+    $had = [long](Read-State)['settings_pause']
+    if ($pu -gt (Get-UnixNow)) {
+        $want = @()
+        if ($had -ne $pu) { Write-Log ('Settings: paused from the inventory until {0} - the settings its policies made are put back.' -f (ConvertFrom-UnixTime $pu)) 'WARN'; Save-State @{ settings_pause = $pu } }
+    } elseif ($had) {
+        Save-State @{ settings_pause = $null }
+        Write-Log 'Settings: the pause is over - the policies are applied again.' 'OK'
+    }
     $state   = Read-PolicyState
     $gpo     = Try-Get { Get-GpoManaged } @{}
     $hk      = [Microsoft.Win32.RegistryKey]::OpenBaseKey('LocalMachine', 'Registry64')
@@ -4480,7 +4512,12 @@ function Invoke-AppControl {
             if ($der) { Save-State @{ console_pin = (Get-Sha256HexBytes $der); console_pin_der = [string]$first }; Write-Log ('Trusting the offline recovery key {0}.' -f (Get-Sha256HexBytes $der).Substring(0, 16)) 'OK' }
         }
     }
+    # paused on this PC from the inventory (agent 1.51.0): program rules / device control, each until then
+    $St['srv_app'] = [long]$A.pause.app
+    $St['srv_dev'] = [long]$A.pause.dev
     $paused = Sync-AcPause $St
+    $appOff = [bool]$St['lift_app']
+    $devOff = [bool]$St['lift_dev']
     if ($paused) { $state.pause = [ordered]@{ until = [long]$St['pause_until']; how = [string]$St['pause_how']; by = [string]$St['pause_by'] } }
 
     # Exemption groups (agent 1.33.0): members from the inventory, local additions, who changed them
@@ -4497,7 +4534,7 @@ function Invoke-AppControl {
     # (before the rules: an Allowlist names this PC's group SIDs - agent 1.38.0)
     $al = $A.applocker
     $wd = $A.wdac
-    if ($paused) {
+    if ($appOff) {
         if ($al) { $state.applocker.status = 'paused' }
         if ($wd) { $state.wdac.status = 'paused' }
     } else {
@@ -4620,12 +4657,15 @@ function Invoke-AppControl {
         }
     }
 
-    # Device control (agent 1.41.0): USB drives
-    try { $state.devctl = Invoke-DeviceControl $A.devctl $St $state.groups }
-    catch { $state.devctl = [ordered]@{ status = 'failed'; message = (Get-InnerMessage $_) }; Write-Log ('Device control: {0}' -f $state.devctl.message) 'WARN' }
+    }   # program rules not paused
 
-    }   # not paused
-    if ($paused -and $A.devctl) { $state.devctl = [ordered]@{ status = 'paused'; mode = [string]$A.devctl.storage } }
+    # Device control (agent 1.41.0): USB drives
+    if ($devOff) {
+        if ($A.devctl) { $state.devctl = [ordered]@{ status = 'paused'; mode = [string]$A.devctl.storage } }
+    } else {
+        try { $state.devctl = Invoke-DeviceControl $A.devctl $St $state.groups }
+        catch { $state.devctl = [ordered]@{ status = 'failed'; message = (Get-InnerMessage $_) }; Write-Log ('Device control: {0}' -f $state.devctl.message) 'WARN' }
+    }
 
     # Trusted folders (agent 1.45.0): who besides administrators may write to them
     if ($A.folders) {
@@ -4841,11 +4881,10 @@ function Get-AcFolderChecks($Folders, [hashtable]$St) {
 
 $AcRequestFile = Join-Path $Cfg.Dir 'appctl-request.json'
 
-# Lift every control this agent applied (records kept, to put them back)
-function Suspend-AppControl([hashtable]$St) {
+# Lift the program rules this agent applied (records kept, to put them back)
+function Suspend-AcApps([hashtable]$St) {
     $grp = $(if ($St['al_group']) { [string]$St['al_group'] } else { 'ITInventoryAppControl' })
     try { [void](Remove-AcMdm $grp) } catch { Write-Log ('App control: could not lift the AppLocker rules: {0}' -f (Get-InnerMessage $_)) 'WARN' }
-    try { [void](Remove-DeviceControl $St) } catch { Write-Log ('Device control: could not lift it: {0}' -f (Get-InnerMessage $_)) 'WARN' }
     if (Test-Path $AcCiTool) {
         foreach ($r in @($St['wdac'].Keys)) {
             $id = [string](ConvertTo-AcHash $St['wdac'][$r])['id']
@@ -4853,8 +4892,12 @@ function Suspend-AppControl([hashtable]$St) {
         }
     }
 }
-# Put back what was lifted, from this PC's own records (works with no server)
-function Resume-AppControl([hashtable]$St) {
+# Lift device control (records kept)
+function Suspend-AcDevices([hashtable]$St) {
+    try { [void](Remove-DeviceControl $St) } catch { Write-Log ('Device control: could not lift it: {0}' -f (Get-InnerMessage $_)) 'WARN' }
+}
+# Put back the program rules that were lifted, from this PC's own records (works with no server)
+function Resume-AcApps([hashtable]$St) {
     $grp = $(if ($St['al_group']) { [string]$St['al_group'] } else { 'ITInventoryAppControl' })
     if ($St['al_policy']) {
         foreach ($p in $St['al_policy'].PSObject.Properties) {
@@ -4871,7 +4914,9 @@ function Resume-AppControl([hashtable]$St) {
         }
     }
     $St['wd_check'] = $null
-    # device control, from the last block this PC applied (also with no server)
+}
+# Put back device control, from the last block this PC applied (also with no server)
+function Resume-AcDevices([hashtable]$St) {
     if ($St['dc_cfg']) {
         try { [void](Set-DeviceControl $St['dc_cfg'] $St (Get-DcExemptSids $St) $null) }
         catch { Write-Log ('Device control: could not put it back: {0}' -f (Get-InnerMessage $_)) 'WARN' }
@@ -4929,16 +4974,35 @@ function Sync-AcPause([hashtable]$St) {
         }
         $St['request_result'] = @{ at = $now; message = $msg }
     }
-    if ([long]$St['pause_until'] -gt $now) {
-        if (-not $St['paused_applied']) { Suspend-AppControl $St; $St['paused_applied'] = $true; Write-Log 'App control: controls lifted for the pause.' 'WARN' }
-        return $true
+    $local = [long]$St['pause_until'] -gt $now
+    if (-not $local -and [long]$St['pause_until'] -gt 0) { $St['pause_until'] = 0 }
+    Sync-AcLift $St $local
+    return $local
+}
+
+# Lift or put back the program rules and device control, each on its own (agent 1.51.0): a local
+# pause / emergency notice lifts both; a pause from the inventory (srv_app / srv_dev, unix time,
+# from the signed block) lifts one. Both end on time with or without a server.
+function Sync-AcLift([hashtable]$St, [bool]$Local) {
+    $now = Get-UnixNow
+    if ($St['paused_applied']) { $St.Remove('paused_applied'); $St['lift_app'] = $true; $St['lift_dev'] = $true }   # lifted by agent 1.50 or older
+    $app = $Local -or [long]$St['srv_app'] -gt $now
+    $dev = $Local -or [long]$St['srv_dev'] -gt $now
+    $why = { param($t) $(if ($Local) { 'for the pause' } else { 'paused from the inventory until ' + (ConvertFrom-UnixTime $t) }) }
+    if ($app -and -not $St['lift_app']) {
+        Suspend-AcApps $St; $St['lift_app'] = $true
+        Write-Log ('App control: program rules lifted ({0}).' -f (& $why ([long]$St['srv_app']))) 'WARN'
+    } elseif (-not $app -and $St['lift_app']) {
+        $St.Remove('lift_app'); Resume-AcApps $St
+        Write-Log 'App control: the pause is over - program rules applied again.' 'OK'
     }
-    if ($St['paused_applied']) {
-        $St.Remove('paused_applied'); $St['pause_until'] = 0
-        Resume-AppControl $St
-        Write-Log 'App control: the pause is over - controls applied again.' 'OK'
+    if ($dev -and -not $St['lift_dev']) {
+        Suspend-AcDevices $St; $St['lift_dev'] = $true
+        Write-Log ('Device control: lifted ({0}).' -f (& $why ([long]$St['srv_dev']))) 'WARN'
+    } elseif (-not $dev -and $St['lift_dev']) {
+        $St.Remove('lift_dev'); Resume-AcDevices $St
+        Write-Log 'Device control: the pause is over - applied again.' 'OK'
     }
-    return $false
 }
 
 # No inventory server answers (or the check-in is not due): pause time, requests and, when
@@ -6636,6 +6700,12 @@ function Invoke-WebControl {
     $St = Read-WebJson $WebStateFile
     if ([long]$W.issued -gt 0 -and [long]$W.issued -lt [long]$St['issued']) { Write-Log 'Web control: an older settings block was refused.' 'WARN'; return }
     $St['issued'] = [long]$W.issued
+    # paused on this PC from the inventory (agent 1.51.0): the guard stops filtering until then and
+    # starts again by itself when the time is up (browser settings stay)
+    $wp = [long]$W.pause; $wn = Get-UnixNow
+    if ($wp -gt $wn -and $wp -ne [long]$St['pause_until']) { Write-Log ('Web control: paused from the inventory until {0}.' -f (ConvertFrom-UnixTime $wp)) 'WARN' }
+    elseif ($wp -le $wn -and [long]$St['pause_until'] -gt $wn) { Write-Log 'Web control: resumed from the inventory.' 'OK' }
+    $St['pause_until'] = $wp
     $bro = @{}
     try { $bro = Set-WebBrowser $W.browser $St } catch { Write-Log ('Web control: browser settings: {0}' -f (Get-InnerMessage $_)) 'WARN' }
     $St['browser'] = $bro
@@ -7148,10 +7218,13 @@ function Invoke-WebGuard {
                 [void](Remove-WebRule); Stop-WebProcs; Set-WebStatus @{ state = 'off' }; break
             }
             $want = $wt | ConvertFrom-Json
-            # an application control pause / emergency notice: no filtering until it ends
-            if ([long](Read-AcState)['pause_until'] -gt (Get-UnixNow)) {
+            # an application control pause / emergency notice, or a web control pause from the
+            # inventory (agent 1.51.0): no filtering until it ends
+            $un = Get-UnixNow
+            $wp = [long](Read-WebJson $WebStateFile)['pause_until']
+            if ([long](Read-AcState)['pause_until'] -gt $un -or $wp -gt $un) {
                 if ($cur -or (Get-WebRules)) { & $flush; [void](Remove-WebRule); Stop-WebProcs; $cur = $null; $wantText = '' }
-                Set-WebStatus @{ state = 'paused'; message = 'Paused with application control on this PC.' }
+                Set-WebStatus @{ state = 'paused'; message = $(if ($wp -gt $un) { 'Paused from the inventory until ' + (ConvertFrom-UnixTime $wp) + '.' } else { 'Paused with application control on this PC.' }) }
                 Start-Sleep -Seconds 10; continue
             }
             $need = $false
@@ -7672,6 +7745,17 @@ function Update-BeforeRun([bool]$ForceRun, [bool]$AsCheckIn = $false) {
 # (and every 6 hours anyway, to put back anything changed by hand); send a full report
 # when the last one is overdue (the PC was off at its times). Quiet unless something
 # happens - an unreachable server is logged at most once an hour.
+# The Windows agent service (the MSI) is alive and runs the check-ins: it writes service.json in this
+# folder (SYSTEM / administrators only) about every minute, with its process id
+function Test-ServiceSupervisor {
+    $s = Try-Get { Get-Content -LiteralPath (Join-Path $Cfg.Dir 'service.json') -Raw -ErrorAction Stop | ConvertFrom-Json }
+    if (-not $s -or -not $s.checkins) { return $false }
+    $age = (Get-UnixNow) - [long]$s.at
+    if ($age -lt 0 -or $age -gt 180) { return $false }
+    $p = Try-Get { Get-Process -Id ([int]$s.pid) -ErrorAction Stop }
+    return [bool]($p -and $p.ProcessName -eq 'ItInv.Agent.Service')
+}
+
 function Invoke-CheckIn {
     if (-not (Get-DeviceKey)) {
         # not enrolled yet: the full run enrols. While IT has not approved this PC (agent 1.34.0),
@@ -7685,6 +7769,9 @@ function Invoke-CheckIn {
         Exit-AgentLock
         return (Invoke-Report -Now)
     }
+    # the Windows agent service runs the check-ins (agent 1.52.0): the scheduled task's run steps aside
+    # while the service is alive, and takes over again by itself when it is not
+    if (-not $Wake -and -not $Service -and (Test-ServiceSupervisor)) { return $true }
     if ($Quiet -and -not $Wake) { Start-Sleep -Seconds (Get-Random -Minimum 0 -Maximum $CheckInJitter) }
     if ($Wake) {
         # Woken by the server (1.27.0): something new is waiting. When the agent is busy (a report,
@@ -7707,7 +7794,7 @@ function Invoke-CheckIn {
         if ($lv -and $lv.poll) { $ci = [Math]::Max($ci, [int]$lv.poll) }
         if (-not $Wake -and $ci -gt 15 -and $st['hello_at']) {
             $since = ((Get-Date) - [datetime]$st['hello_at']).TotalMinutes
-            if ($since -ge 0 -and $since -lt ($ci - 3)) { try { Invoke-AdminGrantExpiry } catch { }; try { Invoke-AcOffline -NoUrls } catch { }; return $true }
+            if ($since -ge 0 -and $since -lt ($ci - 3)) { try { Invoke-AdminGrantExpiry } catch { }; try { Invoke-AcOffline -NoUrls } catch { }; try { Invoke-SettingsPauseEnd } catch { }; return $true }
         }
         # web control: a DNS routing rule must never point at a filter that does not answer (agent 1.48.0)
         try { Repair-WebRule } catch { }
@@ -7719,6 +7806,7 @@ function Invoke-CheckIn {
             # pauses end on time too, and emergency notices are looked for at the emergency locations
             try { Invoke-AdminGrantExpiry } catch { }
             try { Invoke-AcOffline } catch { Write-Log ('App control (offline): {0}' -f (Get-InnerMessage $_)) 'WARN' }
+            try { Invoke-SettingsPauseEnd } catch { Write-Log ('Settings (offline): {0}' -f (Get-InnerMessage $_)) 'WARN' }
             $last = $(if ($st['net_warn_at']) { [datetime]$st['net_warn_at'] } else { [datetime]::MinValue })
             if (((Get-Date) - $last).TotalMinutes -ge 60) {
                 Write-Log ('Check-in: no server could be reached ({0}).' -f ((Get-ServerList) -join ', ')) 'WARN'

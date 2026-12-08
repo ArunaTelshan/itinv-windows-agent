@@ -16,6 +16,7 @@ builder.Services.AddWindowsService(o => o.ServiceName = Paths.ServiceName);
 builder.Logging.AddFilter<EventLogLoggerProvider>("ItInv", LogLevel.Information);   // Event Viewer > Application
 builder.Services.AddSingleton<EngineHost>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<EngineHost>());
+builder.Services.AddHostedService<Supervisor>();
 builder.Services.AddHostedService<PipeServer>();
 builder.Build().Run();
 return 0;

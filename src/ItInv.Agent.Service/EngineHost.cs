@@ -11,7 +11,8 @@ namespace ItInv.Agent.Service;
 ///  2. finds the installed agent - or, when there is none, installs it with the engine template's -Setup
 ///     (it fetches the current publisher-signed agent from the server and checks it itself);
 ///  3. runs "sync now" for the desktop app.
-/// The agent's own scheduled tasks keep doing the regular work for now (P1b moves them into this service).
+/// The regular work (check-ins, live channel, web filter guard) is run by <see cref="Supervisor"/>, with the agent's
+/// own scheduled tasks as the fallback.
 /// </summary>
 public sealed partial class EngineHost(ILogger<EngineHost> log) : BackgroundService
 {
@@ -28,6 +29,8 @@ public sealed partial class EngineHost(ILogger<EngineHost> log) : BackgroundServ
     public DateTime? LastSync { get; private set; }
     public string? LastSyncResult { get; private set; }
     public Engine.Installed? Agent { get; private set; }
+    /// <summary>What the <see cref="Supervisor"/> runs now (check-ins, live channel, web filter guard).</summary>
+    public JsonObject? SupervisorStatus { get; set; }
 
     protected override async Task ExecuteAsync(CancellationToken ct)
     {
@@ -184,6 +187,7 @@ public sealed partial class EngineHost(ILogger<EngineHost> log) : BackgroundServ
         ["lastSetup"] = LastSetup?.ToString("s"),
         ["lastSync"] = LastSync?.ToString("s"),
         ["lastSyncResult"] = LastSyncResult,
+        ["supervisor"] = SupervisorStatus?.DeepClone(),
     };
 
     /// <summary>The setup's last ERROR line from its log (logs\agent.log next to setup.json), without the time stamp.</summary>
