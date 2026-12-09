@@ -2484,7 +2484,7 @@ function Get-ResponseText($R) {
 # server leaves out the ones that did not change (agent 1.20.0). Each part stays signed
 # and is checked where it is used, as before.
 $HelloCacheFile = Join-Path $Cfg.Dir 'hello-cache.json'
-$HelloParts = @{ policy = @('policy_json', 'policy_sig'); actions = @('actions_json', 'actions_sig'); probes = @('probes'); net = @('net_json', 'net_sig'); live = @('live_json', 'live_sig'); console = @('console_json', 'console_sig', 'console_keys'); ext = @('ext_json', 'ext_sig', 'ext_keys'); scripts = @('scripts_json', 'scripts_sig'); appctl = @('appctl_json', 'appctl_sig'); web = @('web_json', 'web_sig'); wa = @('wa_json', 'wa_sig') }
+$HelloParts = @{ policy = @('policy_json', 'policy_sig'); actions = @('actions_json', 'actions_sig'); probes = @('probes'); net = @('net_json', 'net_sig'); live = @('live_json', 'live_sig'); console = @('console_json', 'console_sig', 'console_keys'); ext = @('ext_json', 'ext_sig', 'ext_keys'); scripts = @('scripts_json', 'scripts_sig'); appctl = @('appctl_json', 'appctl_sig'); web = @('web_json', 'web_sig'); wa = @('wa_json', 'wa_sig'); app = @('app_json', 'app_sig') }
 
 function Read-HelloCache {
     return (Try-Get { Get-Content -LiteralPath $HelloCacheFile -Raw -ErrorAction Stop | ConvertFrom-Json })
@@ -7782,6 +7782,27 @@ function Get-AgentServiceHeader {
     return $h.Substring(0, [Math]::Min(240, $h.Length))
 }
 
+# The desktop app's view of this PC (agent 1.54.0): the signed "app" block (its record, the IT controls on it,
+# how to reach IT) is kept in app-info.json in this folder (SYSTEM and administrators only). The Windows service
+# reads it for the app; the app never reads this folder itself. No block from the server = the file goes.
+$AppInfoFile = Join-Path $Cfg.Dir 'app-info.json'
+function Update-AppInfo {
+    $h = $Script:Hello
+    if (-not $h -or $h.auth -ne 'device' -or -not (Test-Admin)) { return }
+    if (-not $h.app_json) {
+        if (Test-Path -LiteralPath $AppInfoFile) { Remove-Item -LiteralPath $AppInfoFile -Force -ErrorAction SilentlyContinue }
+        return
+    }
+    $j = [string]$h.app_json
+    if ([string]$h.app_sig -ne (Get-HmacHex (Get-SignKey) $j)) { Write-Log 'Desktop app: the block was ignored - the signature does not match.' 'WARN'; return }
+    if ($j.Length -gt 65536) { return }
+    $old = Try-Get { [IO.File]::ReadAllText($AppInfoFile) } ''
+    if ($old -eq $j) { return }
+    $tmp = $AppInfoFile + '.tmp'
+    [IO.File]::WriteAllText($tmp, $j, (New-Object Text.UTF8Encoding $false))
+    Move-Item -LiteralPath $tmp -Destination $AppInfoFile -Force
+}
+
 # The installer started earlier is still running (for at most an hour: a process id can be reused)
 function Test-ServiceInstalling($St) {
     if (-not [long]$St['svc_pid'] -or ((Get-UnixNow) - [long]$St['svc_started']) -gt 3600) { return $false }
@@ -7996,6 +8017,8 @@ function Invoke-CheckIn {
         try { Invoke-WebControl } catch { Write-Log ('Web control: {0}' -f (Get-InnerMessage $_)) 'WARN' }
         # The Windows agent service, when the inventory rolls it out to this PC (agent 1.53.0)
         try { Invoke-ServiceMove } catch { Write-Log ('Windows service: {0}' -f (Get-InnerMessage $_)) 'WARN' }
+        # The desktop app's view of this PC, for the Windows service (agent 1.54.0)
+        try { Update-AppInfo } catch { Write-Log ('Desktop app: {0}' -f (Get-InnerMessage $_)) 'WARN' }
         # a local administrator's request the server block did not cover (older server)
         if (Test-Path $AcRequestFile) { try { Invoke-AcOffline -NoUrls } catch { } }
         # self-check about once an hour: tasks, folder permissions, its own script (agent 1.35.0)
