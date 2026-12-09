@@ -1,0 +1,110 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <!--
+    The installer's own pages, when it is opened by hand (a silent install, msiexec /qn, shows none of them):
+      Welcome -> Licence (Apache 2.0, must be accepted) -> Privacy and data use -> Server (only when this PC has
+      no agent yet and this is not an upgrade) -> Ready -> Progress -> Done.
+    The Server page asks for this inventory's address and its enrolment token (both shown in the inventory:
+    All Assets -> Download data collection script). Built on the WixUI_Common dialogs (WixToolset.UI.wixext).
+  -->
+  <Fragment>
+    <!-- an agent already on this PC: the service takes it over, so no server details are needed -->
+    <Property Id="AGENTFOUND">
+      <DirectorySearch Id="AgentDirSearch" Path="[CommonAppDataFolder]it-inventory-agent" Depth="0">
+        <FileSearch Id="AgentScriptSearch" Name="agent.ps1" />
+      </DirectorySearch>
+    </Property>
+    <SetProperty Id="NEEDSERVER" Value="1" After="AppSearch" Sequence="ui"
+                 Condition="NOT Installed AND NOT AGENTFOUND AND NOT WIX_UPGRADE_DETECTED" />
+
+    <UI Id="ItInvUI">
+      <TextStyle Id="WixUI_Font_Normal" FaceName="Tahoma" Size="8" />
+      <TextStyle Id="WixUI_Font_Bigger" FaceName="Tahoma" Size="12" />
+      <TextStyle Id="WixUI_Font_Title" FaceName="Tahoma" Size="9" Bold="yes" />
+      <Property Id="DefaultUIFont" Value="WixUI_Font_Normal" />
+
+      <DialogRef Id="ErrorDlg" />
+      <DialogRef Id="FatalError" />
+      <DialogRef Id="FilesInUse" />
+      <DialogRef Id="MsiRMFilesInUse" />
+      <DialogRef Id="PrepareDlg" />
+      <DialogRef Id="ProgressDlg" />
+      <DialogRef Id="ResumeDlg" />
+      <DialogRef Id="UserExit" />
+
+      <Publish Dialog="LicenseAgreementDlg" Control="Print" Event="DoAction" Value="WixUIPrintEula_$(sys.BUILDARCHSHORT)" />
+      <Publish Dialog="ExitDialog" Control="Finish" Event="EndDialog" Value="Return" Order="999" />
+
+      <Publish Dialog="WelcomeDlg" Control="Next" Event="NewDialog" Value="LicenseAgreementDlg" Condition="NOT Installed" />
+      <Publish Dialog="WelcomeDlg" Control="Next" Event="NewDialog" Value="VerifyReadyDlg" Condition="Installed AND PATCH" />
+
+      <Publish Dialog="LicenseAgreementDlg" Control="Back" Event="NewDialog" Value="WelcomeDlg" />
+      <Publish Dialog="LicenseAgreementDlg" Control="Next" Event="NewDialog" Value="PrivacyDlg" Condition="LicenseAccepted = &quot;1&quot;" />
+
+      <Publish Dialog="PrivacyDlg" Control="Back" Event="NewDialog" Value="LicenseAgreementDlg" />
+      <Publish Dialog="PrivacyDlg" Control="Next" Event="NewDialog" Value="ServerDlg" Condition="NEEDSERVER" />
+      <Publish Dialog="PrivacyDlg" Control="Next" Event="NewDialog" Value="VerifyReadyDlg" Condition="NOT NEEDSERVER" />
+
+      <Publish Dialog="ServerDlg" Control="Back" Event="NewDialog" Value="PrivacyDlg" />
+
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="ServerDlg" Order="1" Condition="NOT Installed AND NEEDSERVER" />
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="PrivacyDlg" Order="1" Condition="NOT Installed AND NOT NEEDSERVER" />
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="MaintenanceTypeDlg" Order="2" Condition="Installed AND NOT PATCH" />
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="WelcomeDlg" Order="2" Condition="Installed AND PATCH" />
+
+      <Publish Dialog="MaintenanceWelcomeDlg" Control="Next" Event="NewDialog" Value="MaintenanceTypeDlg" />
+      <Publish Dialog="MaintenanceTypeDlg" Control="RepairButton" Event="NewDialog" Value="VerifyReadyDlg" />
+      <Publish Dialog="MaintenanceTypeDlg" Control="RemoveButton" Event="NewDialog" Value="VerifyReadyDlg" />
+      <Publish Dialog="MaintenanceTypeDlg" Control="Back" Event="NewDialog" Value="MaintenanceWelcomeDlg" />
+
+      <!-- privacy and data use (the program's privacy statement, shown before anything is installed) -->
+      <Dialog Id="PrivacyDlg" Width="370" Height="270" Title="[ProductName] Setup">
+        <Control Id="BannerBitmap" Type="Bitmap" X="0" Y="0" Width="370" Height="44" TabSkip="no" Text="WixUI_Bmp_Banner" />
+        <Control Id="BannerLine" Type="Line" X="0" Y="44" Width="370" Height="0" />
+        <Control Id="BottomLine" Type="Line" X="0" Y="234" Width="370" Height="0" />
+        <Control Id="Title" Type="Text" X="15" Y="6" Width="280" Height="15" Transparent="yes" NoPrefix="yes" Text="{\WixUI_Font_Title}Privacy and data use" />
+        <Control Id="Description" Type="Text" X="25" Y="23" Width="340" Height="15" Transparent="yes" NoPrefix="yes" Text="What this agent collects, where it sends it, and how to turn it off." />
+        <Control Id="PrivacyText" Type="ScrollableText" X="20" Y="56" Width="330" Height="170" Sunken="yes" TabSkip="no">
+          <Text SourceFile="Privacy.rtf" />
+        </Control>
+        <Control Id="Back" Type="PushButton" X="180" Y="243" Width="56" Height="17" Text="&amp;Back" />
+        <Control Id="Next" Type="PushButton" X="236" Y="243" Width="56" Height="17" Default="yes" Text="&amp;Next" />
+        <Control Id="Cancel" Type="PushButton" X="304" Y="243" Width="56" Height="17" Cancel="yes" Text="Cancel">
+          <Publish Event="SpawnDialog" Value="CancelDlg" />
+        </Control>
+      </Dialog>
+
+      <!-- this inventory's address and enrolment token (a PC without the agent) -->
+      <Dialog Id="ServerDlg" Width="370" Height="270" Title="[ProductName] Setup">
+        <Control Id="BannerBitmap" Type="Bitmap" X="0" Y="0" Width="370" Height="44" TabSkip="no" Text="WixUI_Bmp_Banner" />
+        <Control Id="BannerLine" Type="Line" X="0" Y="44" Width="370" Height="0" />
+        <Control Id="BottomLine" Type="Line" X="0" Y="234" Width="370" Height="0" />
+        <Control Id="Title" Type="Text" X="15" Y="6" Width="280" Height="15" Transparent="yes" NoPrefix="yes" Text="{\WixUI_Font_Title}Connect to your inventory" />
+        <Control Id="Description" Type="Text" X="25" Y="23" Width="340" Height="15" Transparent="yes" NoPrefix="yes" Text="This PC has no agent yet. Enter where it should report." />
+        <Control Id="Help" Type="Text" X="20" Y="56" Width="330" Height="40" NoPrefix="yes" Text="Both are shown in your inventory: All Assets, then the menu (three dots), then Download data collection script, under Windows installer (MSI). Ask your IT department if you don't have them." />
+        <Control Id="UrlLabel" Type="Text" X="20" Y="102" Width="330" Height="12" NoPrefix="yes" Text="&amp;Server address (for example https://inventory.example.com/)" />
+        <Control Id="Url" Type="Edit" X="20" Y="116" Width="330" Height="17" Property="SERVERURL" Text="{512}" />
+        <Control Id="TokenLabel" Type="Text" X="20" Y="144" Width="330" Height="12" NoPrefix="yes" Text="&amp;Enrolment token (starts with enr-)" />
+        <Control Id="Token" Type="Edit" X="20" Y="158" Width="330" Height="17" Property="ENROLLTOKEN" Text="{512}" />
+        <Control Id="Note" Type="Text" X="20" Y="186" Width="330" Height="40" NoPrefix="yes" Text="The service keeps both in a folder only SYSTEM and administrators can open. It then downloads the agent from that server and checks the publisher's signature before it runs it. IT links the PC to its asset." />
+        <Control Id="Back" Type="PushButton" X="180" Y="243" Width="56" Height="17" Text="&amp;Back" />
+        <Control Id="Next" Type="PushButton" X="236" Y="243" Width="56" Height="17" Default="yes" Text="&amp;Next">
+          <Publish Event="SpawnDialog" Value="ServerInvalidDlg" Condition="NOT (SERVERURL ~&lt;&lt; &quot;https://&quot; OR SERVERURL ~&lt;&lt; &quot;http://&quot;) OR NOT (ENROLLTOKEN ~&lt;&lt; &quot;enr-&quot;)" />
+          <Publish Event="NewDialog" Value="VerifyReadyDlg" Condition="(SERVERURL ~&lt;&lt; &quot;https://&quot; OR SERVERURL ~&lt;&lt; &quot;http://&quot;) AND ENROLLTOKEN ~&lt;&lt; &quot;enr-&quot;" />
+        </Control>
+        <Control Id="Cancel" Type="PushButton" X="304" Y="243" Width="56" Height="17" Cancel="yes" Text="Cancel">
+          <Publish Event="SpawnDialog" Value="CancelDlg" />
+        </Control>
+      </Dialog>
+
+      <Dialog Id="ServerInvalidDlg" Width="260" Height="95" Title="[ProductName] Setup" NoMinimize="yes">
+        <Control Id="Icon" Type="Icon" X="15" Y="15" Width="24" Height="24" FixedSize="yes" IconSize="32" Text="WixUI_Ico_Exclam" />
+        <Control Id="Text" Type="Text" X="48" Y="15" Width="200" Height="45" NoPrefix="yes" Text="Enter the server address, starting with https://, and the enrolment token, starting with enr-." />
+        <Control Id="OK" Type="PushButton" X="102" Y="67" Width="56" Height="17" Default="yes" Cancel="yes" Text="OK">
+          <Publish Event="EndDialog" Value="Return" />
+        </Control>
+      </Dialog>
+    </UI>
+
+    <UIRef Id="WixUI_Common" />
+  </Fragment>
+</Wix>

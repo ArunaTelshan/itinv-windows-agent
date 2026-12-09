@@ -29,7 +29,7 @@ jobs:
       - name: Version
         shell: pwsh
         run: |
-          $v = if ('${{ github.ref_type }}' -eq 'tag') { '${{ github.ref_name }}'.TrimStart('v') } else { '0.1.${{ github.run_number }}' }
+          $v = if ('${{ github.ref_type }}' -eq 'tag') { '${{ github.ref_name }}'.TrimStart('v') } else { '0.0.${{ github.run_number }}' }   # test builds rank below every release
           if ($v -notmatch '^\d+\.\d+\.\d+$') { throw "bad version $v" }
           "VERSION=$v" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
 

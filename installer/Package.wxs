@@ -66,6 +66,10 @@
               Condition="REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE AND NOT KEEPAGENT" />
     </InstallExecuteSequence>
 
+    <!-- opened by hand: licence, privacy and data use, and the server details on a PC without the agent (UI.wxs) -->
+    <UIRef Id="ItInvUI" />
+    <WixVariable Id="WixUILicenseRtf" Value="License.rtf" />
+
     <Feature Id="Main">
       <ComponentGroupRef Id="ServiceFiles" />
       <ComponentGroupRef Id="EngineFiles" />
