@@ -18,6 +18,7 @@ public sealed partial class EngineHost(ILogger<EngineHost> log) : BackgroundServ
 {
     private static readonly TimeSpan[] Backoff = [TimeSpan.FromMinutes(5), TimeSpan.FromMinutes(15), TimeSpan.FromHours(1), TimeSpan.FromHours(6)];
     private readonly object _gate = new();
+    private readonly SemaphoreSlim _wake = new(0, 1);
     private DateTime _nextSetup = DateTime.MinValue;
     private DateTime _lastSync = DateTime.MinValue;
     private int _fails;
@@ -41,7 +42,7 @@ public sealed partial class EngineHost(ILogger<EngineHost> log) : BackgroundServ
             try { await Tick(ct); }
             catch (OperationCanceledException) { break; }
             catch (Exception e) { log.LogError(e, "Engine check failed"); }
-            try { await Task.Delay(TimeSpan.FromMinutes(5), ct); } catch (OperationCanceledException) { break; }
+            try { await _wake.WaitAsync(TimeSpan.FromMinutes(5), ct); } catch (OperationCanceledException) { break; }
         }
     }
 
@@ -126,6 +127,67 @@ public sealed partial class EngineHost(ILogger<EngineHost> log) : BackgroundServ
         }
         try { Registry.LocalMachine.DeleteSubKeyTree(Paths.SetupRegKey, throwOnMissingSubKey: false); }
         catch (Exception e) { log.LogWarning(e, "Could not remove the installer's setup values from the registry"); }
+    }
+
+    [GeneratedRegex(@"^enr-\d{10}-[0-9a-f]{40}$")]
+    private static partial Regex EnrolToken();
+
+    /// <summary>
+    /// The desktop app's "Connect this PC" (an elevated administrator, checked by the pipe server): on a PC without
+    /// an agent, keep the server address(es) and enrolment token in setup.json and install the agent now.
+    /// </summary>
+    public (bool ok, string message) Configure(string serversRaw, string token, string by)
+    {
+        if (Agent is not null) return (false, "This PC is already connected to an inventory.");
+        if (State == "agent-not-trusted") return (false, LastError ?? "The agent folder on this PC is not safe to run.");
+        if (State == "installing") return (false, "The agent is being installed already. Please wait.");
+        var servers = ServerList(serversRaw);
+        if (servers.Count == 0) return (false, "Enter the server address, starting with https://.");
+        if (!EnrolToken().IsMatch(token)) return (false, "Enter the enrolment token: it starts with enr- (copy it from the inventory's agent install page).");
+        var list = new JsonArray();
+        foreach (var x in servers) list.Add((JsonNode)x);
+        lock (_gate)
+        {
+            WriteJson(Paths.SetupFile, new JsonObject
+            {
+                ["servers"] = list, ["enrol"] = token, ["from"] = "app", ["by"] = by, ["at"] = DateTime.Now.ToString("s"),
+            });
+            _nextSetup = DateTime.MinValue;
+            _fails = 0;
+            LastError = null;
+        }
+        log.LogInformation("{By} connected this PC to {Servers} from the desktop app", by, string.Join(", ", servers));
+        Wake();
+        return (true, "Connecting: the agent is being installed. This takes a minute or two.");
+    }
+
+    /// <summary>Run the next check now instead of in up to 5 minutes.</summary>
+    private void Wake()
+    {
+        try { _wake.Release(); } catch (SemaphoreFullException) { }
+    }
+
+    /// <summary>
+    /// What the desktop app shows: the service state and, from the installed agent, this PC's own record that the
+    /// inventory sent (app-info.json, written by the agent from a block signed with this PC's key).
+    /// </summary>
+    public JsonObject AppInfo()
+    {
+        var o = new JsonObject { ["ok"] = true, ["state"] = State, ["error"] = LastError };
+        var agent = Agent;
+        if (agent is null) return o;
+        try
+        {
+            var fi = new FileInfo(Path.Combine(agent.Dir, "app-info.json"));
+            if (fi.Exists && !fi.Attributes.HasFlag(FileAttributes.ReparsePoint) && fi.Length <= 65536
+                && JsonNode.Parse(File.ReadAllText(fi.FullName)) is JsonObject info)
+            {
+                o["info"] = info;
+                o["updated"] = fi.LastWriteTime.ToString("s");
+            }
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Text.Json.JsonException) { }
+        return o;
     }
 
     [GeneratedRegex(@"[\s;,]+")]

@@ -9,7 +9,7 @@ using System.Text.Json.Nodes;
 namespace ItInv.Agent.Service;
 
 /// <summary>The caller, as Windows tells it: never taken from the request.</summary>
-public sealed record Caller(string Sid, string Name, uint Pid, uint Session, string? Exe, string Check);
+public sealed record Caller(string Sid, string Name, bool Admin, uint Pid, uint Session, string? Exe, string Check);
 
 /// <summary>
 /// Local named pipe for the desktop app. Security rules (each one tested on a real PC in P0):
@@ -17,7 +17,9 @@ public sealed record Caller(string Sid, string Name, uint Pid, uint Session, str
 ///    may create another instance of the pipe (FirstPipeInstance + no CreateNewInstance right), so it can't be squatted;
 ///  - the caller is identified by Windows: the account of the client process's token (pid from the pipe), cross-checked
 ///    with impersonation when the client allows it (a different real account is refused); a caller that can't be identified gets nothing;
-///  - only fixed commands, one per connection, rate-limited per user, every call logged.
+///  - only fixed commands, one per connection, rate-limited per user, every call logged;
+///  - "setup" (connect a PC that has no agent to an inventory server) only for an elevated administrator, and only
+///    while no agent is installed: pointing the agent at another server would hand that server control of the PC.
 /// </summary>
 public sealed class PipeServer(ILogger<PipeServer> log, EngineHost engine) : BackgroundService
 {
@@ -78,7 +80,7 @@ public sealed class PipeServer(ILogger<PipeServer> log, EngineHost engine) : Bac
                 else
                 {
                     cmd = ReadCmd(line);
-                    reply = Run(cmd, who);
+                    reply = Run(cmd, who, line);
                 }
             }
             log.LogInformation("pipe: {Cmd} from {User} (pid {Pid}, session {Session}, {Exe}) {Why}", cmd, who?.Name ?? "unknown", who?.Pid, who?.Session, who?.Exe, why ?? who?.Check);
@@ -99,6 +101,19 @@ public sealed class PipeServer(ILogger<PipeServer> log, EngineHost engine) : Bac
             return Array.IndexOf(Ipc.Commands, c) >= 0 ? c : "unknown";
         }
         catch (JsonException) { return "unknown"; }
+    }
+
+    /// <summary>The "setup" request's server address(es) and enrolment token (strings only; checked by the engine host).</summary>
+    private static (string servers, string token) ReadSetup(string line)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(line);
+            var r = doc.RootElement;
+            string Get(string k) => r.TryGetProperty(k, out var v) && v.ValueKind == JsonValueKind.String ? (v.GetString() ?? "").Trim() : "";
+            return (Get("servers"), Get("token"));
+        }
+        catch (JsonException) { return ("", ""); }
     }
 
     /// <summary>Who is on the other end, from Windows: (caller, null) or (null, reason).</summary>
@@ -129,10 +144,10 @@ public sealed class PipeServer(ILogger<PipeServer> log, EngineHost engine) : Bac
         }
         catch (Exception e) { check = "impersonation not allowed by the client (" + e.GetType().Name + "); identity from its process"; }
 
-        return (new Caller(user.Value.Sid, user.Value.Name, pid, session, PipeNative.ProcessPath(pid), check), null);
+        return (new Caller(user.Value.Sid, user.Value.Name, user.Value.Admin, pid, session, PipeNative.ProcessPath(pid), check), null);
     }
 
-    private JsonObject Run(string cmd, Caller who)
+    private JsonObject Run(string cmd, Caller who, string line)
     {
         switch (cmd)
         {
@@ -149,7 +164,7 @@ public sealed class PipeServer(ILogger<PipeServer> log, EngineHost engine) : Bac
                     ["ok"] = true,
                     ["caller"] = new JsonObject
                     {
-                        ["Sid"] = who.Sid, ["Name"] = who.Name, ["Pid"] = who.Pid, ["Session"] = who.Session,
+                        ["Sid"] = who.Sid, ["Name"] = who.Name, ["Admin"] = who.Admin, ["Pid"] = who.Pid, ["Session"] = who.Session,
                         ["Exe"] = who.Exe, ["Check"] = who.Check,
                     },
                 };
@@ -161,6 +176,14 @@ public sealed class PipeServer(ILogger<PipeServer> log, EngineHost engine) : Bac
                 if (!Allow(who, "sync", TimeSpan.FromSeconds(10))) return Fail("Please wait a few seconds before trying again.");
                 var (ok, message) = engine.Sync();
                 return new JsonObject { ["ok"] = ok, ["message"] = message };
+            case "info":
+                return engine.AppInfo();
+            case "setup":
+                if (!who.Admin) return Fail("Only an administrator can connect this PC: open the app as administrator.");
+                if (!Allow(who, "setup", TimeSpan.FromSeconds(10))) return Fail("Please wait a few seconds before trying again.");
+                var (servers, token) = ReadSetup(line);
+                var (sok, smsg) = engine.Configure(servers, token, who.Name);
+                return new JsonObject { ["ok"] = sok, ["message"] = smsg };
             default:
                 return Fail("unknown command");
         }

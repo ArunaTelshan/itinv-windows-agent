@@ -4,7 +4,9 @@
     <ProductVersion Condition="'$(ProductVersion)' == ''">0.1.0</ProductVersion>
     <OutputName>itinv-agent-$(ProductVersion)-$(InstallerPlatform)</OutputName>
     <EngineDir Condition="'$(EngineDir)' == ''">$(MSBuildThisFileDirectory)..\engine</EngineDir>
-    <DefineConstants>ProductVersion=$(ProductVersion);ServiceDir=$(ServiceDir);EngineDir=$(EngineDir)</DefineConstants>
+    <DefineConstants>ProductVersion=$(ProductVersion);ServiceDir=$(ServiceDir);EngineDir=$(EngineDir);AppDir=$(AppDir)</DefineConstants>
+    <!-- ICE03: language ids inside Windows App SDK resource DLLs; ICE38/43/57: per-machine Start menu shortcut (known false positives) -->
+    <SuppressIces>ICE03;ICE38;ICE43;ICE57</SuppressIces>
   </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="WixToolset.Util.wixext" Version="5.0.2" />

@@ -2,7 +2,7 @@
      xmlns:util="http://wixtoolset.org/schemas/v4/wxs/util">
 
   <!--
-    IT Inventory Agent: the Windows service and the PowerShell engine.
+    IT Inventory Agent: the Windows service, the PowerShell engine and the desktop app.
 
     Install:    msiexec /i itinv-agent-<version>-x64.msi /qn SERVERURL=https://inventory.example.com/ ENROLLTOKEN=enr-...
     Upgrade:    run the newer MSI (no properties needed; the PC keeps its enrolment)
@@ -25,10 +25,13 @@
     <Property Id="KEEPAGENT" Secure="yes" />
     <Property Id="ARPURLINFOABOUT" Value="https://github.com/ArunaTelshan/itinv-windows-agent" />
     <Property Id="ARPNOMODIFY" Value="1" />
+    <Icon Id="app.ico" SourceFile="$(var.AppDir)\Assets\app.ico" />
+    <Property Id="ARPPRODUCTICON" Value="app.ico" />
 
     <StandardDirectory Id="ProgramFiles64Folder">
       <Directory Id="INSTALLFOLDER" Name="IT Inventory Agent">
         <Directory Id="ENGINEDIR" Name="engine" />
+        <Directory Id="APPDIR" Name="app" />
       </Directory>
     </StandardDirectory>
 
@@ -49,6 +52,27 @@
     <ComponentGroup Id="EngineFiles" Directory="ENGINEDIR">
       <Files Include="$(var.EngineDir)\**" />
     </ComponentGroup>
+
+    <!-- the desktop app for the person at the PC (WinUI 3, self-contained) -->
+    <ComponentGroup Id="AppFiles" Directory="APPDIR">
+      <Files Include="$(var.AppDir)\**" />
+    </ComponentGroup>
+
+    <!-- its icon in the notification area for everyone who signs in (the inventory can turn the icon off) -->
+    <Component Id="RunAtSignIn" Directory="APPDIR">
+      <RegistryValue Root="HKLM" Key="SOFTWARE\Microsoft\Windows\CurrentVersion\Run" Name="ItInvAgentApp"
+                     Value="&quot;[APPDIR]ItInv.Agent.App.exe&quot; --tray" Type="string" KeyPath="yes" />
+    </Component>
+
+    <Component Id="StartMenu" Directory="ProgramMenuFolder">
+      <Shortcut Id="AppShortcut" Name="IT Inventory Agent" Description="This PC, its IT controls and how to reach IT"
+                Target="[APPDIR]ItInv.Agent.App.exe" WorkingDirectory="APPDIR" />
+      <RegistryValue Root="HKLM" Key="SOFTWARE\IT Inventory Agent" Name="StartMenuShortcut" Value="1" Type="integer" KeyPath="yes" />
+    </Component>
+
+    <!-- the app runs in each signed-in person's session: close it before its files are replaced or removed -->
+    <util:CloseApplication Id="CloseApp" Target="ItInv.Agent.App.exe" CloseMessage="no" ElevatedCloseMessage="no"
+                           TerminateProcess="0" Timeout="3" RebootPrompt="no" />
 
     <!-- only when SERVERURL or ENROLLTOKEN was given; the service deletes the key once it has taken the values -->
     <Component Id="SetupValues" Directory="INSTALLFOLDER" Condition="SERVERURL OR ENROLLTOKEN" Transitive="yes">
@@ -74,6 +98,9 @@
       <ComponentGroupRef Id="ServiceFiles" />
       <ComponentGroupRef Id="EngineFiles" />
       <ComponentRef Id="SetupValues" />
+      <ComponentGroupRef Id="AppFiles" />
+      <ComponentRef Id="RunAtSignIn" />
+      <ComponentRef Id="StartMenu" />
     </Feature>
   </Package>
 </Wix>

@@ -1,0 +1,451 @@
+using System.Diagnostics;
+using System.Net.Mail;
+using System.Text;
+using System.Text.Json.Nodes;
+using Microsoft.UI.Dispatching;
+using Microsoft.UI.Text;
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Media;
+using Microsoft.Win32;
+using Windows.ApplicationModel.DataTransfer;
+
+namespace ItInv.Agent.App;
+
+/// <summary>
+/// The window: This PC (the inventory's record of it, Sync now), IT controls, Health, Get help; and, on a PC that
+/// is not connected yet, Connect this PC. Everything shown comes from the local service; the app itself never
+/// talks to the network.
+/// </summary>
+public sealed partial class MainWindow : Window
+{
+    private static readonly string[] NotConnected = ["not-configured", "installing", "failed", "agent-not-trusted"];
+    private readonly DispatcherQueueTimer _timer;
+    private JsonNode? _info;
+    private JsonObject? _status;
+    private bool _refreshing, _syncing, _connecting;
+    private string _page = "pc";
+
+    public MainWindow()
+    {
+        InitializeComponent();
+        AppWindow.Resize(new Windows.Graphics.SizeInt32(900, 680));
+        AppWindow.SetIcon(Path.Combine(AppContext.BaseDirectory, "Assets", "app.ico"));
+        ExtendsContentIntoTitleBar = true;
+        SetTitleBar(AppTitleBar);
+        // closing the window keeps the app in the notification area (when it has its icon there)
+        AppWindow.Closing += (_, e) =>
+        {
+            if (!App.Exiting && !App.SetupMode && ((App)Application.Current).HasTray) { e.Cancel = true; AppWindow.Hide(); }
+        };
+        Closed += (_, _) => { if (!App.Exiting) ((App)Application.Current).ExitApp(fromWindow: true); };
+
+        Nav.SelectedItem = NavPc;
+        if (App.SetupMode)
+        {
+            TitleText.Text = "IT Inventory Agent - connect this PC";
+            ShowPage("setup");
+            SetupForm.Visibility = Visibility.Visible;
+            Nav.IsPaneVisible = false;
+        }
+
+        _timer = DispatcherQueue.CreateTimer();
+        _timer.Interval = TimeSpan.FromSeconds(30);
+        _timer.Tick += (_, _) => { if (AppWindow.IsVisible) Refresh(); };
+        _timer.Start();
+    }
+
+    private void Nav_SelectionChanged(NavigationView sender, NavigationViewSelectionChangedEventArgs args)
+    {
+        if (args.SelectedItem is NavigationViewItem { Tag: string tag }) ShowPage(tag);
+    }
+
+    private void ShowPage(string page)
+    {
+        _page = page;
+        PcPage.Visibility = page == "pc" ? Visibility.Visible : Visibility.Collapsed;
+        ControlsPage.Visibility = page == "controls" ? Visibility.Visible : Visibility.Collapsed;
+        HealthPage.Visibility = page == "health" ? Visibility.Visible : Visibility.Collapsed;
+        HelpPage.Visibility = page == "help" ? Visibility.Visible : Visibility.Collapsed;
+        SetupPage.Visibility = page == "setup" ? Visibility.Visible : Visibility.Collapsed;
+        if (page == "health") RenderHealth();
+    }
+
+    // ── refresh ────────────────────────────────────────────────────────────────────────────────────
+
+    /// <summary>Ask the service for the PC's record and its state, and show them.</summary>
+    public async void Refresh()
+    {
+        if (_refreshing) return;
+        _refreshing = true;
+        try
+        {
+            var info = await ServiceClient.Call("info");
+            var status = info.Ok ? await ServiceClient.Call("status") : info;
+            _status = status.Ok ? status.Data : null;
+            _info = info.Ok ? info.Data?["info"] : null;
+            string state = info.Ok ? J.S(info.Data, "state") : "";
+            if (App.SetupMode) { RenderSetup(info, state); return; }
+            if (!info.Ok)
+            {
+                Nav.IsPaneVisible = true;
+                SetStatus(InfoBarSeverity.Error, "The agent service is not available", info.Message);
+                SyncBtn.IsEnabled = false;
+                RenderDetails(null, null);
+                return;
+            }
+            if (Array.IndexOf(NotConnected, state) >= 0)
+            {
+                Nav.IsPaneVisible = false;
+                ShowPage("setup");
+                RenderSetup(info, state);
+                return;
+            }
+            Nav.IsPaneVisible = true;
+            if (_page == "setup") { Nav.SelectedItem = NavPc; ShowPage("pc"); }
+            RenderConnected(info.Data);
+        }
+        catch (Exception e) { Log.Error("refresh", e); }
+        finally { _refreshing = false; }
+    }
+
+    private void SetStatus(InfoBarSeverity sev, string title, string message)
+    {
+        StatusBar.Severity = sev;
+        StatusBar.Title = title;
+        StatusBar.Message = message;
+    }
+
+    private void RenderConnected(JsonObject? reply)
+    {
+        string org = J.S(_info, "org");
+        TitleText.Text = org == "" ? "IT Inventory Agent" : "IT Inventory Agent - " + org;
+
+        // the last time this PC checked in with IT: the service's own check-ins, or the last Sync now
+        var sup = _status?["supervisor"];
+        DateTime? last = J.T(sup, "lastCheckIn");
+        string result = J.S(sup, "lastCheckInResult");
+        var ls = J.T(_status, "lastSync");
+        if (ls is not null && (last is null || ls > last)) { last = ls; result = J.S(_status, "lastSyncResult"); }
+
+        string who = org == "" ? "your IT team" : org + " IT";
+        if (result is "failed" or "timed out" || result.StartsWith("failed", StringComparison.Ordinal))
+            SetStatus(InfoBarSeverity.Warning, "Managed by " + who, "The last sync did not finish" + (last is not null ? " (" + J.When(last.Value) + ")" : "") + ". It is tried again automatically.");
+        else if (last is not null)
+            SetStatus(InfoBarSeverity.Success, "Managed by " + who, "Last sync with IT: " + J.When(last.Value) + ".");
+        else
+            SetStatus(InfoBarSeverity.Success, "Managed by " + who, "Connected.");
+        ((App)Application.Current).SetTrayTip("IT Inventory Agent" + (last is not null ? " - last sync " + J.When(last.Value) : ""));
+        if (!_syncing) SyncBtn.IsEnabled = true;
+
+        RenderDetails(_info, J.T(reply, "updated"));
+        RenderControls();
+        RenderHelp();
+        if (_page == "health") RenderHealth();
+    }
+
+    // ── This PC ────────────────────────────────────────────────────────────────────────────────────
+
+    private void RenderDetails(JsonNode? info, DateTime? updated)
+    {
+        var dev = info?["device"];
+        var rows = new List<(string, string)>
+        {
+            ("PC name", Environment.MachineName),
+            ("Signed in as", Environment.UserDomainName.Equals(Environment.MachineName, StringComparison.OrdinalIgnoreCase)
+                ? Environment.UserName : Environment.UserDomainName + "\\" + Environment.UserName),
+        };
+        void Add(string label, string value) { if (value != "") rows.Add((label, value)); }
+        Add("Asset tag", J.S(dev, "tag"));
+        Add("Model", J.S(dev, "model") != "" ? J.S(dev, "model") : J.S(dev, "item"));
+        Add("Serial number", J.S(dev, "serial"));
+        Add("Assigned to", J.S(dev, "owner"));
+        Add("Department", J.S(dev, "department"));
+        Add("Branch", J.S(dev, "branch"));
+        Add("Warranty", Warranty(J.S(dev, "warranty")));
+        Add("Windows", WindowsName());
+
+        Details.Children.Clear();
+        Details.RowDefinitions.Clear();
+        for (int i = 0; i < rows.Count; i++)
+        {
+            Details.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            var l = new TextBlock { Text = rows[i].Item1, Foreground = Res("TextFillColorSecondaryBrush") };
+            var v = new TextBlock { Text = rows[i].Item2, IsTextSelectionEnabled = true, TextWrapping = TextWrapping.Wrap };
+            Grid.SetRow(l, i);
+            Grid.SetRow(v, i);
+            Grid.SetColumn(v, 1);
+            Details.Children.Add(l);
+            Details.Children.Add(v);
+        }
+        DetailsNote.Text = info is null
+            ? "The details from your IT team's inventory show here after the next sync."
+            : "From your IT team's inventory" + (updated is not null ? ", updated " + J.When(updated.Value) : "") + ". If something is wrong, tell your IT team.";
+    }
+
+    private static string Warranty(string date)
+    {
+        if (!DateTime.TryParse(date, out var d)) return "";
+        int days = (int)(d.Date - DateTime.Today).TotalDays;
+        string when = d.ToString("d MMM yyyy");
+        return days < 0 ? "Ended " + when : days <= 60 ? "Until " + when + " (" + days + " day" + (days == 1 ? "" : "s") + " left)" : "Until " + when;
+    }
+
+    private static string WindowsName()
+    {
+        try
+        {
+            using var k = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion");
+            string name = k?.GetValue("ProductName") as string ?? "Windows";
+            string ver = k?.GetValue("DisplayVersion") as string ?? "";
+            if (int.TryParse(k?.GetValue("CurrentBuildNumber") as string, out int build) && build >= 22000) name = name.Replace("Windows 10", "Windows 11");
+            return (name + " " + ver).Trim();
+        }
+        catch (Exception) { return "Windows"; }
+    }
+
+    private async void Sync_Click(object sender, RoutedEventArgs e) => await SyncNow();
+
+    /// <summary>Sync now: the service runs one check-in; show how it ended.</summary>
+    public async Task SyncNow()
+    {
+        if (_syncing) return;
+        _syncing = true;
+        SyncBtn.IsEnabled = false;
+        SyncRing.IsActive = true;
+        try
+        {
+            var r = await ServiceClient.Call("sync");
+            SyncText.Text = r.Message;
+            if (!r.Ok) return;
+            var until = DateTime.Now.AddMinutes(5);
+            string result = "running";
+            while (DateTime.Now < until)
+            {
+                await Task.Delay(3000);
+                var s = await ServiceClient.Call("status");
+                result = J.S(s.Data, "lastSyncResult");
+                if (result != "running") break;
+            }
+            SyncText.Text = result switch
+            {
+                "ok" => "Done: this PC is up to date with IT.",
+                "running" => "Still syncing in the background.",
+                _ => "The sync did not finish (" + result + "). It is tried again automatically.",
+            };
+        }
+        finally
+        {
+            SyncRing.IsActive = false;
+            _syncing = false;
+            Refresh();
+        }
+    }
+
+    // ── IT controls ────────────────────────────────────────────────────────────────────────────────
+
+    private void RenderControls()
+    {
+        ControlsList.Children.Clear();
+        var list = (_info?["controls"] as JsonArray)?.OfType<JsonObject>().ToList() ?? [];
+        ControlsIntro.Text = list.Count == 0
+            ? "Your IT team does not manage any controls on this PC."
+            : "Your IT team manages these on this PC. They apply to everyone who uses it.";
+        foreach (var c in list)
+        {
+            var p = new StackPanel { Spacing = 2 };
+            p.Children.Add(new TextBlock { Text = J.S(c, "title"), FontWeight = FontWeights.SemiBold });
+            p.Children.Add(new TextBlock { Text = J.S(c, "text"), TextWrapping = TextWrapping.Wrap, Foreground = Res("TextFillColorSecondaryBrush") });
+            long until = J.L(c, "paused_until");
+            if (until > DateTimeOffset.UtcNow.ToUnixTimeSeconds())
+            {
+                var t = DateTimeOffset.FromUnixTimeSeconds(until).LocalDateTime;
+                p.Children.Add(new TextBlock { Text = "Paused by IT until " + t.ToString("ddd d MMM") + " " + t.ToString("t"), Margin = new Thickness(0, 4, 0, 0),
+                                               Foreground = Res("SystemFillColorCautionBrush") });
+            }
+            ControlsList.Children.Add(Card(p));
+        }
+    }
+
+    // ── Health ─────────────────────────────────────────────────────────────────────────────────────
+
+    private void RenderHealth()
+    {
+        HealthList.Children.Clear();
+        foreach (var h in Health.Read())
+        {
+            var g = new Grid { ColumnSpacing = 12 };
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            var icon = new FontIcon
+            {
+                Glyph = h.Warn ? "" : "", FontSize = 16, VerticalAlignment = VerticalAlignment.Top, Margin = new Thickness(0, 2, 0, 0),
+                Foreground = Res(h.Warn ? "SystemFillColorCautionBrush" : "SystemFillColorSuccessBrush"),
+            };
+            var p = new StackPanel { Spacing = 2 };
+            p.Children.Add(new TextBlock { Text = h.Title, FontWeight = FontWeights.SemiBold });
+            p.Children.Add(new TextBlock { Text = h.Value, TextWrapping = TextWrapping.Wrap });
+            if (h.Tip is not null) p.Children.Add(new TextBlock { Text = h.Tip, TextWrapping = TextWrapping.Wrap, Foreground = Res("TextFillColorSecondaryBrush") });
+            Grid.SetColumn(p, 1);
+            g.Children.Add(icon);
+            g.Children.Add(p);
+            HealthList.Children.Add(Card(g));
+        }
+    }
+
+    // ── Get help ───────────────────────────────────────────────────────────────────────────────────
+
+    private void RenderHelp()
+    {
+        HelpList.Children.Clear();
+        var s = _info?["support"];
+        string org = J.S(_info, "org");
+        string phone = J.S(s, "phone"), extn = J.S(s, "extn"), email = J.S(s, "email"), portal = J.S(s, "portal");
+        var secondary = Res("TextFillColorSecondaryBrush");
+
+        if (Web(portal) is Uri u)
+        {
+            var b = new Button { Style = (Style)Application.Current.Resources["AccentButtonStyle"] };
+            b.Content = IconText("", "Open the IT support portal");
+            b.Click += async (_, _) => await Windows.System.Launcher.LaunchUriAsync(u);
+            var p = new StackPanel { Spacing = 6 };
+            p.Children.Add(new TextBlock { Text = "Ask for help, report a problem or follow your requests.", TextWrapping = TextWrapping.Wrap });
+            p.Children.Add(b);
+            HelpList.Children.Add(Card(p));
+        }
+        if (phone != "" || extn != "")
+        {
+            var p = new StackPanel { Spacing = 2 };
+            p.Children.Add(new TextBlock { Text = "Phone", Foreground = secondary });
+            p.Children.Add(new TextBlock { Text = phone + (extn != "" ? (phone != "" ? " " : "") + "(extension " + extn + ")" : ""), IsTextSelectionEnabled = true, FontSize = 16 });
+            HelpList.Children.Add(Card(p));
+        }
+        if (Email(email) is string addr)
+        {
+            var p = new StackPanel { Spacing = 2 };
+            p.Children.Add(new TextBlock { Text = "Email", Foreground = secondary });
+            var link = new HyperlinkButton { Content = addr, Padding = new Thickness(0) };
+            link.Click += async (_, _) => await Windows.System.Launcher.LaunchUriAsync(new Uri("mailto:" + Uri.EscapeDataString(addr).Replace("%40", "@")));
+            p.Children.Add(link);
+            HelpList.Children.Add(Card(p));
+        }
+        HelpIntro.Text = HelpList.Children.Count == 0
+            ? "Your IT team has not added its contact details here yet."
+            : "Contact " + (org == "" ? "your IT team" : org + " IT") + ":";
+    }
+
+    /// <summary>An http(s) address only: never a file, a program or another protocol handler.</summary>
+    private static Uri? Web(string s) =>
+        Uri.TryCreate(s, UriKind.Absolute, out var u) && (u.Scheme == Uri.UriSchemeHttps || u.Scheme == Uri.UriSchemeHttp) && u.UserInfo == "" ? u : null;
+
+    private static string? Email(string s)
+    {
+        try { return s != "" && new MailAddress(s).Address == s && s.IndexOfAny(['?', '&', ' ']) < 0 ? s : null; }
+        catch (FormatException) { return null; }
+    }
+
+    private void CopyDetails_Click(object sender, RoutedEventArgs e)
+    {
+        var dev = _info?["device"];
+        var sb = new StringBuilder();
+        sb.AppendLine("PC name: " + Environment.MachineName);
+        if (J.S(dev, "tag") != "") sb.AppendLine("Asset tag: " + J.S(dev, "tag"));
+        if (J.S(dev, "serial") != "") sb.AppendLine("Serial number: " + J.S(dev, "serial"));
+        sb.AppendLine("Signed in as: " + Environment.UserName);
+        var dp = new DataPackage();
+        dp.SetText(sb.ToString());
+        Clipboard.SetContent(dp);
+        CopyText.Text = "Copied. Paste it into your message.";
+    }
+
+    // ── Connect this PC ────────────────────────────────────────────────────────────────────────────
+
+    private void RenderSetup(Reply info, string state)
+    {
+        TitleText.Text = "IT Inventory Agent";
+        bool admin = App.SetupMode;
+        SetupAsk.Visibility = !admin && state is "not-configured" or "failed" ? Visibility.Visible : Visibility.Collapsed;
+        SetupForm.Visibility = admin && state is not ("installed" or "agent-not-trusted") ? Visibility.Visible : Visibility.Collapsed;
+        string err = J.S(info.Data, "error");
+        if (!info.Ok) Bar(InfoBarSeverity.Error, "The agent service is not available", info.Message);
+        else if (state == "installed") Bar(InfoBarSeverity.Success, "Connected", "This PC is connected to your IT team's inventory." + (admin ? " You can close this window." : ""));
+        else if (state == "installing") Bar(InfoBarSeverity.Informational, "Connecting…", "The agent is being installed. This takes a minute or two.");
+        else if (state == "agent-not-trusted") Bar(InfoBarSeverity.Error, "The agent on this PC is not safe to run", err);
+        else if (state == "failed" && err != "") Bar(InfoBarSeverity.Warning, "Could not connect", err);
+        else SetupBar.IsOpen = false;
+        SetupRing.IsActive = _connecting || state == "installing";
+        ConnectBtn.IsEnabled = !_connecting && state != "installing";
+    }
+
+    private void Bar(InfoBarSeverity sev, string title, string message)
+    {
+        SetupBar.Severity = sev;
+        SetupBar.Title = title;
+        SetupBar.Message = message;
+        SetupBar.IsOpen = true;
+    }
+
+    /// <summary>Start a copy of this app as administrator (UAC) that shows the connect form.</summary>
+    private void Elevate_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            Process.Start(new ProcessStartInfo(Environment.ProcessPath!, "--setup") { UseShellExecute = true, Verb = "runas" });
+        }
+        catch (System.ComponentModel.Win32Exception x) when (x.NativeErrorCode == 1223) { }   // the person said no to UAC
+        catch (Exception x) { Bar(InfoBarSeverity.Error, "Could not start as administrator", x.Message); }
+    }
+
+    private async void Connect_Click(object sender, RoutedEventArgs e)
+    {
+        if (_connecting) return;
+        _connecting = true;
+        ConnectBtn.IsEnabled = false;
+        SetupRing.IsActive = true;
+        try
+        {
+            var r = await ServiceClient.Call(new JsonObject { ["cmd"] = "setup", ["servers"] = ServerBox.Text.Trim(), ["token"] = TokenBox.Password.Trim() });
+            if (!r.Ok) { Bar(InfoBarSeverity.Warning, "Could not connect", r.Message); return; }
+            Bar(InfoBarSeverity.Informational, "Connecting…", r.Message);
+            TokenBox.Password = "";
+            var until = DateTime.Now.AddMinutes(16);
+            while (DateTime.Now < until)
+            {
+                await Task.Delay(3000);
+                var s = await ServiceClient.Call("info");
+                string st = J.S(s.Data, "state");
+                if (st is "installed" or "failed" or "agent-not-trusted" || !s.Ok) { _connecting = false; RenderSetup(s, st); return; }
+            }
+        }
+        finally
+        {
+            _connecting = false;
+            SetupRing.IsActive = false;
+            ConnectBtn.IsEnabled = true;
+        }
+    }
+
+    // ── bits ───────────────────────────────────────────────────────────────────────────────────────
+
+    /// <summary>A theme brush by name (follows light / dark); grey if the theme does not have it.</summary>
+    private static Brush Res(string key) =>
+        Application.Current.Resources.TryGetValue(key, out var v) && v is Brush b ? b : new SolidColorBrush(Microsoft.UI.Colors.Gray);
+
+    private static Border Card(UIElement child) => new()
+    {
+        Padding = new Thickness(16, 12, 16, 12),
+        CornerRadius = new CornerRadius(8),
+        BorderThickness = new Thickness(1),
+        Background = Res("CardBackgroundFillColorDefaultBrush"),
+        BorderBrush = Res("CardStrokeColorDefaultBrush"),
+        Child = child,
+    };
+
+    private static StackPanel IconText(string glyph, string text)
+    {
+        var p = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        p.Children.Add(new FontIcon { Glyph = glyph, FontSize = 14 });
+        p.Children.Add(new TextBlock { Text = text });
+        return p;
+    }
+}

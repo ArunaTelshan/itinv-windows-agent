@@ -1,9 +1,9 @@
 # IT Inventory Windows agent
 
 The Windows device agent for IT Inventory: a Windows service, the PowerShell engine that does the device work, a
-desktop app for the person using the PC (coming), and an MSI installer. Licensed under the Apache License 2.0.
+desktop app for the person using the PC, and an MSI installer. Licensed under the Apache License 2.0.
 
-> **Status: early releases (P1).** The MSI installs the service and the engine. Builds are not code-signed yet
+> **Status: early releases.** The MSI installs the service, the engine and the desktop app. Builds are not code-signed yet
 > (see [Code signing policy](CODE_SIGNING_POLICY.md)).
 
 ## What is in it
@@ -12,7 +12,7 @@ desktop app for the person using the PC (coming), and an MSI installer. Licensed
 | Engine | `engine/` | `agent-template.ps1`: the device agent (Windows PowerShell 5.1). It reports the PC's hardware, software and health to the organisation's inventory server, and applies the policies IT sets there (settings, software, local admin password, app and device control, web control). `agent-template.sig.json` is the publisher's signature over it. |
 | Service | `src/ItInv.Agent.Service` | Runs as SYSTEM. Installs the engine on first start, runs its check-ins and keeps its live channel and web filter running (the engine's own scheduled tasks stay as the fallback), and answers the desktop app on a local named pipe with a short list of fixed commands. |
 | Installer | `installer/` | WiX MSI for x64 and arm64. |
-| Desktop app | (P2) | Shows this device, who it belongs to, its health and policies, with *Sync now* and help. |
+| Desktop app | `src/ItInv.Agent.App` | WinUI 3, runs as the signed-in person. Shows this PC as the inventory knows it (asset tag, model, who it is assigned to), the IT controls on it, a quick health check and how to reach IT, with *Sync now*. On a PC without the agent, an administrator can connect it here (server address and enrolment token). It only talks to the local service; it never goes on the network itself. |
 
 ## Installing
 ```
@@ -40,9 +40,12 @@ to remove only the service.
   SYSTEM and administrators can change. It never runs a command, script or path sent by a client.
 - The named pipe accepts only local, interactive callers. Windows tells the service who is calling (from the
   calling program's own account); the request can't claim to be someone else.
+- Connecting a PC to a server (the app's *Connect this PC*) is accepted only from an elevated administrator and only
+  while no agent is installed, because the server an agent reports to manages the PC.
+- The app trusts the pipe only when it is owned by SYSTEM and served by the service's own process.
 
 ## Building
-GitHub Actions builds everything (`.github/workflows/build.yml`): the service with Native AOT and the MSI for x64
+GitHub Actions builds everything (`.github/workflows/build.yml`): the service and the app with Native AOT, and the MSI for x64
 and arm64. A tag `vX.Y.Z` publishes a release with both MSIs and `SHA256SUMS.txt`. The workflow also checks that
 `engine/agent-template.ps1` matches its signature. A new engine is copied in with `tools/sync-engine.ps1`.
 

@@ -13,21 +13,30 @@ namespace ItInv.Agent;
 public static class Ipc
 {
     public const string PipeName = "itinv-agent";
+    /// <summary>Longest request the service reads.</summary>
     public const int MaxLine = 4096;
-    public static readonly string[] Commands = ["hello", "whoami", "status", "sync"];
+    /// <summary>Longest answer the app reads (the device info is the largest, a few KB).</summary>
+    public const int MaxReply = 256 * 1024;
+    public static readonly string[] Commands = ["hello", "whoami", "status", "sync", "info", "setup"];
 
-    public static async Task<string?> ReadLineAsync(PipeStream s, CancellationToken ct)
+    /// <summary>One line (one request or one answer per connection); null when it is longer than max or closed early.</summary>
+    public static async Task<string?> ReadLineAsync(PipeStream s, CancellationToken ct, int max = MaxLine)
     {
-        var buf = new byte[1];
+        var buf = new byte[4096];
         var ms = new MemoryStream();
-        while (ms.Length < MaxLine)
+        while (ms.Length <= max)
         {
             int n = await s.ReadAsync(buf, ct);
             if (n == 0) break;
-            if (buf[0] == (byte)'\n') return Encoding.UTF8.GetString(ms.ToArray());
-            ms.WriteByte(buf[0]);
+            int nl = Array.IndexOf(buf, (byte)'\n', 0, n);
+            if (nl >= 0)
+            {
+                ms.Write(buf, 0, nl);
+                return ms.Length <= max ? Encoding.UTF8.GetString(ms.ToArray()) : null;
+            }
+            ms.Write(buf, 0, n);
         }
-        return null;   // too long or closed early
+        return null;
     }
 
     public static async Task WriteLineAsync(PipeStream s, JsonObject value, CancellationToken ct)
@@ -81,8 +90,11 @@ public static class PipeNative
         finally { CloseHandle(h); }
     }
 
-    /// <summary>The account a process runs as (SID, name), read from its token; null when it can't be read.</summary>
-    public static (string Sid, string Name)? ProcessUser(uint pid)
+    /// <summary>
+    /// The account a process runs as (SID, name), read from its token, and whether that token is an elevated
+    /// administrator's (UAC "Run as administrator": the Administrators group is enabled, not deny-only); null when it can't be read.
+    /// </summary>
+    public static (string Sid, string Name, bool Admin)? ProcessUser(uint pid)
     {
         IntPtr h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
         if (h == IntPtr.Zero) return null;
@@ -95,7 +107,9 @@ public static class PipeNative
                 if (id.User is null) return null;
                 string name;
                 try { name = id.Name; } catch (SystemException) { name = id.User.Value; }
-                return (id.User.Value, name);
+                bool admin;
+                try { admin = new WindowsPrincipal(id).IsInRole(WindowsBuiltInRole.Administrator); } catch (SystemException) { admin = false; }
+                return (id.User.Value, name, admin);
             }
             finally { CloseHandle(t); }
         }

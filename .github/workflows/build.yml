@@ -1,4 +1,4 @@
-# Build the service (Native AOT) and the MSI for x64 and arm64.
+# Build the service and the desktop app (Native AOT) and the MSI for x64 and arm64.
 # A tag vX.Y.Z also publishes a GitHub release with both MSIs and their SHA-256 sums.
 name: build
 
@@ -48,15 +48,23 @@ jobs:
         shell: pwsh
         run: dotnet publish src/ItInv.Agent.Service -c Release -r win-${{ matrix.arch }} -p:Version=$env:VERSION -p:DebugType=none -o out/service
 
+      - name: Publish the desktop app (WinUI 3, unpackaged, self-contained, Native AOT)
+        shell: pwsh
+        run: |
+          dotnet publish src/ItInv.Agent.App -c Release -r win-${{ matrix.arch }} -p:Platform=${{ matrix.arch }} -p:PublishAot=true -p:Version=$env:VERSION -p:DebugType=none -o out/app
+          if (-not (Test-Path out/app/ItInv.Agent.App.exe)) { throw 'no app exe' }
+          if (-not (Get-ChildItem out/app -Filter *.pri)) { throw 'no .pri file in the app folder: WinUI would crash at start' }
+
       - name: Build the MSI
         shell: pwsh
-        run: dotnet build installer -c Release -p:InstallerPlatform=${{ matrix.arch }} -p:ProductVersion=$env:VERSION -p:ServiceDir="$PWD\out\service" -o out/msi
+        run: dotnet build installer -c Release -p:InstallerPlatform=${{ matrix.arch }} -p:ProductVersion=$env:VERSION -p:ServiceDir="$PWD\out\service" -p:AppDir="$PWD\out\app" -o out/msi
 
       - name: Sizes
         shell: pwsh
         run: |
           $msi = Get-Item out/msi/*.msi
-          "| ${{ matrix.arch }} | service $('{0:N1} MB' -f ((Get-Item out/service/ItInv.Agent.Service.exe).Length / 1MB)) | $($msi.Name) $('{0:N1} MB' -f ($msi.Length / 1MB)) |" |
+          $app = (Get-ChildItem out/app -Recurse -File | Measure-Object Length -Sum).Sum
+          "| ${{ matrix.arch }} | service $('{0:N1} MB' -f ((Get-Item out/service/ItInv.Agent.Service.exe).Length / 1MB)) | app folder $('{0:N1} MB' -f ($app / 1MB)) | $($msi.Name) $('{0:N1} MB' -f ($msi.Length / 1MB)) |" |
             Out-File $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
