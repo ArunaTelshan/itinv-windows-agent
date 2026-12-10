@@ -25,7 +25,7 @@
         <!-- full menu on a wide window, icons only when narrower, a menu button when narrow -->
         <NavigationView x:Name="Nav" Grid.Row="1" PaneDisplayMode="Auto" IsBackButtonVisible="Collapsed" IsSettingsVisible="False"
                         OpenPaneLength="200" ExpandedModeThresholdWidth="760" CompactModeThresholdWidth="500"
-                        SelectionChanged="Nav_SelectionChanged">
+                        SelectionChanged="Nav_SelectionChanged" DisplayModeChanged="Nav_DisplayModeChanged">
             <NavigationView.MenuItems>
                 <NavigationViewItem x:Name="NavPc" Content="This PC" Tag="pc">
                     <NavigationViewItem.Icon><FontIcon Glyph="&#xE7F8;" /></NavigationViewItem.Icon>

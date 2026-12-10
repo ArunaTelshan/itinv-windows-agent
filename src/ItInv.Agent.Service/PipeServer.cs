@@ -83,7 +83,10 @@ public sealed class PipeServer(ILogger<PipeServer> log, EngineHost engine) : Bac
                     reply = Run(cmd, who, line);
                 }
             }
-            log.LogInformation("pipe: {Cmd} from {User} (pid {Pid}, session {Session}, {Exe}) {Why}", cmd, who?.Name ?? "unknown", who?.Pid, who?.Session, who?.Exe, why ?? who?.Check);
+            // the app reads hello / status / info every few seconds while it is open: only actions and refusals go to
+            // Event Viewer, reads stay at Debug level (not written there)
+            var level = cmd is "hello" or "status" or "info" or "whoami" && who is not null ? LogLevel.Debug : LogLevel.Information;
+            log.Log(level, "pipe: {Cmd} from {User} (pid {Pid}, session {Session}, {Exe}) {Why}", cmd, who?.Name ?? "unknown", who?.Pid, who?.Session, who?.Exe, why ?? who?.Check);
             if (s.IsConnected) await Ipc.WriteLineAsync(s, reply, cts.Token);
         }
         catch (IOException) { }   // the client went away

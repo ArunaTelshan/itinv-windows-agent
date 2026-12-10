@@ -71,6 +71,10 @@ public sealed partial class MainWindow : Window
         if (args.SelectedItem is NavigationViewItem { Tag: string tag }) ShowPage(tag);
     }
 
+    /// <summary>On a narrow window the menu is only a button at the top left: start the page below it.</summary>
+    private void Nav_DisplayModeChanged(NavigationView sender, NavigationViewDisplayModeChangedEventArgs args) =>
+        PageArea.Padding = args.DisplayMode == NavigationViewDisplayMode.Minimal ? new Thickness(24, 52, 24, 28) : new Thickness(32, 12, 32, 28);
+
     private void ShowPage(string page)
     {
         _page = page;
