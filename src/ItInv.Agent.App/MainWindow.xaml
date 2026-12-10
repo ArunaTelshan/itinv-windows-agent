@@ -22,8 +22,10 @@
             </StackPanel>
         </Grid>
 
-        <NavigationView x:Name="Nav" Grid.Row="1" PaneDisplayMode="Left" IsBackButtonVisible="Collapsed" IsSettingsVisible="False"
-                        IsPaneToggleButtonVisible="False" OpenPaneLength="200" SelectionChanged="Nav_SelectionChanged">
+        <!-- full menu on a wide window, icons only when narrower, a menu button when narrow -->
+        <NavigationView x:Name="Nav" Grid.Row="1" PaneDisplayMode="Auto" IsBackButtonVisible="Collapsed" IsSettingsVisible="False"
+                        OpenPaneLength="200" ExpandedModeThresholdWidth="760" CompactModeThresholdWidth="500"
+                        SelectionChanged="Nav_SelectionChanged">
             <NavigationView.MenuItems>
                 <NavigationViewItem x:Name="NavPc" Content="This PC" Tag="pc">
                     <NavigationViewItem.Icon><FontIcon Glyph="&#xE7F8;" /></NavigationViewItem.Icon>
@@ -40,22 +42,27 @@
             </NavigationView.MenuItems>
 
             <ScrollViewer>
-                <Grid Padding="32,12,32,28" MaxWidth="760" HorizontalAlignment="Left">
+                <Grid x:Name="PageArea" Padding="32,12,32,28" MaxWidth="760" HorizontalAlignment="Left">
 
                     <!-- This PC -->
                     <StackPanel x:Name="PcPage" Spacing="14">
                         <TextBlock Text="This PC" Style="{StaticResource TitleTextBlockStyle}" />
                         <InfoBar x:Name="StatusBar" IsOpen="True" IsClosable="False" Severity="Informational" Title="Checking…" />
-                        <StackPanel Orientation="Horizontal" Spacing="12">
-                            <Button x:Name="SyncBtn" Style="{StaticResource AccentButtonStyle}" Click="Sync_Click">
+                        <Grid ColumnSpacing="12">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto" />
+                                <ColumnDefinition Width="Auto" />
+                                <ColumnDefinition Width="*" />
+                            </Grid.ColumnDefinitions>
+                            <Button x:Name="SyncBtn" Style="{StaticResource AccentButtonStyle}" Click="Sync_Click" VerticalAlignment="Top">
                                 <StackPanel Orientation="Horizontal" Spacing="8">
                                     <FontIcon Glyph="&#xE895;" FontSize="14" />
                                     <TextBlock Text="Sync now" />
                                 </StackPanel>
                             </Button>
-                            <ProgressRing x:Name="SyncRing" IsActive="False" Width="20" Height="20" />
-                            <TextBlock x:Name="SyncText" VerticalAlignment="Center" TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                        </StackPanel>
+                            <ProgressRing x:Name="SyncRing" Grid.Column="1" IsActive="False" Width="20" Height="20" VerticalAlignment="Top" Margin="0,6,0,0" />
+                            <TextBlock x:Name="SyncText" Grid.Column="2" VerticalAlignment="Center" TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                        </Grid>
                         <TextBlock Text="Sync now checks with your IT team for new settings and sends this PC's details." FontSize="12"
                                    Foreground="{ThemeResource TextFillColorTertiaryBrush}" TextWrapping="Wrap" />
                         <Border Padding="20,16" CornerRadius="8" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
@@ -92,14 +99,14 @@
                         <StackPanel x:Name="HelpList" Spacing="10" />
                         <TextBlock Text="When you call or write, give your PC's details so IT can find it quickly." TextWrapping="Wrap" Margin="0,8,0,0"
                                    Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                        <StackPanel Orientation="Horizontal" Spacing="12">
+                        <StackPanel Spacing="8">
                             <Button Click="CopyDetails_Click">
                                 <StackPanel Orientation="Horizontal" Spacing="8">
                                     <FontIcon Glyph="&#xE8C8;" FontSize="14" />
                                     <TextBlock Text="Copy my PC's details" />
                                 </StackPanel>
                             </Button>
-                            <TextBlock x:Name="CopyText" VerticalAlignment="Center" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                            <TextBlock x:Name="CopyText" TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
                         </StackPanel>
                     </StackPanel>
 

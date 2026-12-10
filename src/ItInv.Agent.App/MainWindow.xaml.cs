@@ -4,6 +4,7 @@ using System.Text;
 using System.Text.Json.Nodes;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Text;
+using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
@@ -24,12 +25,22 @@ public sealed partial class MainWindow : Window
     private JsonNode? _info;
     private JsonObject? _status;
     private bool _refreshing, _syncing, _connecting;
+    /// <summary>A Sync now still running in the background: its result is shown when a refresh sees it end.</summary>
+    private bool _syncPending;
     private string _page = "pc";
 
     public MainWindow()
     {
         InitializeComponent();
-        AppWindow.Resize(new Windows.Graphics.SizeInt32(900, 680));
+        // sizes in screen pixels: scale for the display (125 %, 150 % ...), and never smaller than the pages need
+        double scale = GetDpiForWindow(WinRT.Interop.WindowNative.GetWindowHandle(this)) / 96.0;
+        if (scale <= 0) scale = 1;
+        AppWindow.Resize(new Windows.Graphics.SizeInt32((int)(880 * scale), (int)(640 * scale)));
+        if (AppWindow.Presenter is OverlappedPresenter op)
+        {
+            op.PreferredMinimumWidth = (int)(400 * scale);
+            op.PreferredMinimumHeight = (int)(440 * scale);
+        }
         AppWindow.SetIcon(Path.Combine(AppContext.BaseDirectory, "Assets", "app.ico"));
         ExtendsContentIntoTitleBar = true;
         SetTitleBar(AppTitleBar);
@@ -126,7 +137,7 @@ public sealed partial class MainWindow : Window
         DateTime? last = J.T(sup, "lastCheckIn");
         string result = J.S(sup, "lastCheckInResult");
         var ls = J.T(_status, "lastSync");
-        if (ls is not null && (last is null || ls > last)) { last = ls; result = J.S(_status, "lastSyncResult"); }
+        if (ls is not null && (last is null || ls > last) && J.S(_status, "lastSyncResult") != "running") { last = ls; result = J.S(_status, "lastSyncResult"); }
 
         string who = org == "" ? "your IT team" : org + " IT";
         if (result is "failed" or "timed out" || result.StartsWith("failed", StringComparison.Ordinal))
@@ -137,6 +148,7 @@ public sealed partial class MainWindow : Window
             SetStatus(InfoBarSeverity.Success, "Managed by " + who, "Connected.");
         ((App)Application.Current).SetTrayTip("IT Inventory Agent" + (last is not null ? " - last sync " + J.When(last.Value) : ""));
         if (!_syncing) SyncBtn.IsEnabled = true;
+        ShowSyncState();
 
         RenderDetails(_info, J.T(reply, "updated"));
         RenderControls();
@@ -206,7 +218,10 @@ public sealed partial class MainWindow : Window
 
     private async void Sync_Click(object sender, RoutedEventArgs e) => await SyncNow();
 
-    /// <summary>Sync now: the service runs one check-in; show how it ended.</summary>
+    /// <summary>
+    /// Sync now: the service runs one check-in. Most end within a minute; one that waits for the agent's own work (a
+    /// full report after a restart takes a few minutes) goes on in the background, and its result shows when it ends.
+    /// </summary>
     public async Task SyncNow()
     {
         if (_syncing) return;
@@ -216,30 +231,47 @@ public sealed partial class MainWindow : Window
         try
         {
             var r = await ServiceClient.Call("sync");
-            SyncText.Text = r.Message;
-            if (!r.Ok) return;
-            var until = DateTime.Now.AddMinutes(5);
-            string result = "running";
+            if (!r.Ok) { SyncText.Text = r.Message; return; }
+            SyncText.Text = "Syncing with IT…";
+            _syncPending = true;
+            var until = DateTime.Now.AddSeconds(60);
             while (DateTime.Now < until)
             {
                 await Task.Delay(3000);
                 var s = await ServiceClient.Call("status");
-                result = J.S(s.Data, "lastSyncResult");
-                if (result != "running") break;
+                if (s.Ok) _status = s.Data;
+                if (!s.Ok || J.S(s.Data, "lastSyncResult") != "running") break;
             }
-            SyncText.Text = result switch
-            {
-                "ok" => "Done: this PC is up to date with IT.",
-                "running" => "Still syncing in the background.",
-                _ => "The sync did not finish (" + result + "). It is tried again automatically.",
-            };
+            ShowSyncState();
         }
         finally
         {
-            SyncRing.IsActive = false;
             _syncing = false;
+            SyncBtn.IsEnabled = true;
             Refresh();
         }
+    }
+
+    /// <summary>The Sync now line: still running, or how the last one this window started ended.</summary>
+    private void ShowSyncState()
+    {
+        string r = J.S(_status, "lastSyncResult");
+        bool running = r == "running";
+        SyncRing.IsActive = _syncing || running;
+        _timer.Interval = TimeSpan.FromSeconds(running ? 10 : 30);   // look more often while a sync runs
+        if (running)
+        {
+            if (_syncPending && !_syncing)
+                SyncText.Text = "Still syncing in the background. After a restart the PC first sends its full report, which takes a few minutes; this page shows when it is done.";
+            else if (!_syncPending)
+                SyncText.Text = "Syncing with IT…";
+            return;
+        }
+        if (!_syncPending) return;
+        _syncPending = false;
+        var t = J.T(_status, "lastSync");
+        SyncText.Text = r == "ok" ? "Done" + (t is not null ? " (started " + t.Value.ToString("t") + ")" : "") + ": this PC is up to date with IT."
+                      : r == "" ? "" : "The sync did not finish (" + r + "). It is tried again automatically.";
     }
 
     // ── IT controls ────────────────────────────────────────────────────────────────────────────────
@@ -248,7 +280,9 @@ public sealed partial class MainWindow : Window
     {
         ControlsList.Children.Clear();
         var list = (_info?["controls"] as JsonArray)?.OfType<JsonObject>().ToList() ?? [];
-        ControlsIntro.Text = list.Count == 0
+        ControlsIntro.Text = _info is null
+            ? "The IT controls on this PC show here after the next sync with IT."
+            : list.Count == 0
             ? "Your IT team does not manage any controls on this PC."
             : "Your IT team manages these on this PC. They apply to everyone who uses it.";
         foreach (var c in list)
@@ -329,7 +363,9 @@ public sealed partial class MainWindow : Window
             p.Children.Add(link);
             HelpList.Children.Add(Card(p));
         }
-        HelpIntro.Text = HelpList.Children.Count == 0
+        HelpIntro.Text = _info is null
+            ? "Your IT team's contact details show here after the next sync with IT."
+            : HelpList.Children.Count == 0
             ? "Your IT team has not added its contact details here yet."
             : "Contact " + (org == "" ? "your IT team" : org + " IT") + ":";
     }
@@ -424,6 +460,9 @@ public sealed partial class MainWindow : Window
             ConnectBtn.IsEnabled = true;
         }
     }
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern uint GetDpiForWindow(IntPtr hwnd);
 
     // ── bits ───────────────────────────────────────────────────────────────────────────────────────
 
