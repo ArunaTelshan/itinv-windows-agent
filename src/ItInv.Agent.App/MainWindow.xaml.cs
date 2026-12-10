@@ -44,12 +44,13 @@ public sealed partial class MainWindow : Window
         AppWindow.SetIcon(Path.Combine(AppContext.BaseDirectory, "Assets", "app.ico"));
         ExtendsContentIntoTitleBar = true;
         SetTitleBar(AppTitleBar);
-        // closing the window keeps the app in the notification area (when it has its icon there)
-        AppWindow.Closing += (_, e) =>
+        // closing the window ends it (the app keeps only its notification-area icon, and gives the memory back);
+        // without the icon, or in setup mode, closing quits the app
+        Closed += (_, _) =>
         {
-            if (!App.Exiting && !App.SetupMode && ((App)Application.Current).HasTray) { e.Cancel = true; AppWindow.Hide(); }
+            _timer?.Stop();
+            ((App)Application.Current).WindowClosed();
         };
-        Closed += (_, _) => { if (!App.Exiting) ((App)Application.Current).ExitApp(fromWindow: true); };
 
         Nav.SelectedItem = NavPc;
         if (App.SetupMode)

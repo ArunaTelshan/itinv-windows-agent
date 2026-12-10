@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using H.NotifyIcon;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
@@ -8,7 +9,8 @@ namespace ItInv.Agent.App;
 /// <summary>
 /// Start modes:
 ///   (none)    open the window (Start menu); a copy already running is shown instead
-///   --tray    started at sign-in: only the notification-area icon, unless the inventory turned it off
+///   --tray    started at sign-in: only the notification-area icon, unless the inventory turned it off. The window
+///             is made only when opened and ended when closed, so the app sitting there all day stays small.
 ///   --setup   "Connect this PC", started as administrator by the app itself: only the connect page, no tray
 /// </summary>
 public partial class App : Application
@@ -35,6 +37,8 @@ public partial class App : Application
     {
         var argv = Environment.GetCommandLineArgs();
         bool trayOnly = argv.Any(a => a.Equals("--tray", StringComparison.OrdinalIgnoreCase));
+        // closing the window must not end the app while its icon is in the notification area
+        DispatcherShutdownMode = DispatcherShutdownMode.OnExplicitShutdown;
         SetupMode = argv.Any(a => a.Equals("--setup", StringComparison.OrdinalIgnoreCase)) && ServiceClient.IsElevated();
 
         if (!SetupMode)
@@ -55,7 +59,6 @@ public partial class App : Application
             }) { IsBackground = true, Name = "show-signal" }.Start();
         }
 
-        _window = new MainWindow();
         if (SetupMode) { ShowWindow(); return; }
 
         if (trayOnly)
@@ -65,6 +68,8 @@ public partial class App : Application
             var info = r.Data?["info"];
             if (r.Ok && info is not null && !J.B(info, "tray", true)) { ExitApp(); return; }
             CreateTray();
+            if (_tray is null) { ExitApp(); return; }     // no icon could be made: nothing to show at sign-in
+            TrimSoon();
         }
         else
         {
@@ -104,21 +109,54 @@ public partial class App : Application
 
     public void ShowWindow()
     {
-        if (_window is null) return;
+        if (Exiting) return;
+        _window ??= new MainWindow();
         _window.AppWindow.Show();
         _window.Activate();
         _window.Refresh();
     }
 
-    /// <summary>Quit: the tray icon goes, then the window (unless it is closing already), then the app.</summary>
-    public void ExitApp(bool fromWindow = false)
+    /// <summary>The window closed: keep only the icon (memory given back), or quit when there is no icon.</summary>
+    public void WindowClosed()
     {
+        _window = null;
+        if (Exiting) return;
+        if (SetupMode || _tray is null) { ExitApp(); return; }
+        TrimSoon();
+    }
+
+    /// <summary>Quit: the tray icon goes, then the window, then the app.</summary>
+    public void ExitApp()
+    {
+        if (Exiting) return;
         Exiting = true;
         _tray?.Dispose();
         _tray = null;
-        if (!fromWindow) _window?.Close();
+        var w = _window;
+        _window = null;
+        w?.Close();
         Exit();
     }
+
+    /// <summary>A few seconds after the window goes: free what it used and hand the memory back to Windows.</summary>
+    private void TrimSoon()
+    {
+        var t = DispatcherQueue.GetForCurrentThread().CreateTimer();
+        t.Interval = TimeSpan.FromSeconds(3);
+        t.IsRepeating = false;
+        t.Tick += (_, _) =>
+        {
+            if (_window is not null || Exiting) return;
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+            GC.Collect();
+            try { EmptyWorkingSet(System.Diagnostics.Process.GetCurrentProcess().Handle); } catch { }
+        };
+        t.Start();
+    }
+
+    [DllImport("psapi.dll")]
+    private static extern int EmptyWorkingSet(IntPtr process);
 }
 
 /// <summary>Minimal ICommand for the tray's left click.</summary>
