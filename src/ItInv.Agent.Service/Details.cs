@@ -27,7 +27,7 @@ public sealed class Details(ILogger<Details> log, EngineHost engine)
         if (reply["info"] is not JsonObject info) return reply;
         var copy = (JsonObject)info.DeepClone();
         var keys = new JsonArray();
-        if (copy["details"] is JsonObject d) foreach (var kv in d) keys.Add(JsonValue.Create(kv.Key));
+        if (copy["details"] is JsonObject d) foreach (var kv in d) keys.Add((JsonNode?)JsonValue.Create(kv.Key));
         var mode = Mode(copy["pin"]);
         copy.Remove("details");
         copy.Remove("pin");
