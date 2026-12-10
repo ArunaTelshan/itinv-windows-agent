@@ -22,7 +22,7 @@ public sealed record Caller(string Sid, string Name, bool Admin, uint Pid, uint 
 ///  - "setup" (connect a PC that has no agent to an inventory server) only for an elevated administrator, and only
 ///    while no agent is installed: pointing the agent at another server would hand that server control of the PC.
 /// </summary>
-public sealed class PipeServer(ILogger<PipeServer> log, EngineHost engine, Tools tools) : BackgroundService
+public sealed class PipeServer(ILogger<PipeServer> log, EngineHost engine, Tools tools, Details details) : BackgroundService
 {
     private readonly ConcurrentDictionary<string, DateTime> _lastTool = new();
     private static readonly string? OwnSid = WindowsIdentity.GetCurrent().User?.Value;
@@ -121,12 +121,15 @@ public sealed class PipeServer(ILogger<PipeServer> log, EngineHost engine, Tools
     }
 
     /// <summary>The "tool" request's tool id (a short word; anything else matches no tool).</summary>
-    private static string ReadId(string line)
+    private static string ReadId(string line) => ReadString(line, "id", 20);
+
+    /// <summary>A short string field of a request ("" when missing or longer than max).</summary>
+    private static string ReadString(string line, string name, int max)
     {
         try
         {
             using var doc = JsonDocument.Parse(line);
-            return doc.RootElement.TryGetProperty("id", out var v) && v.ValueKind == JsonValueKind.String && (v.GetString() ?? "").Length <= 20 ? v.GetString() ?? "" : "";
+            return doc.RootElement.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String && (v.GetString() ?? "").Length <= max ? v.GetString() ?? "" : "";
         }
         catch (JsonException) { return ""; }
     }
@@ -193,7 +196,10 @@ public sealed class PipeServer(ILogger<PipeServer> log, EngineHost engine, Tools
                 var (ok, message) = engine.Sync();
                 return new JsonObject { ["ok"] = ok, ["message"] = message };
             case "info":
-                return engine.AppInfo();
+                return Details.ForApp(engine.AppInfo());
+            case "details":
+                if (!Allow(who, "details", TimeSpan.FromSeconds(1))) return Fail("Please wait a moment before trying again.");
+                return details.Get(ReadString(line, "pin", 16), who);
             case "tool":
                 if (!Allow(who, "tool", TimeSpan.FromSeconds(3))) return Fail("Please wait a few seconds before trying again.");
                 return tools.Start(ReadId(line), who);

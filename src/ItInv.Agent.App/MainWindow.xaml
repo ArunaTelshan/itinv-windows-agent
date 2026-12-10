@@ -85,6 +85,19 @@
                         <TextBlock Text="IT controls" Style="{StaticResource TitleTextBlockStyle}" />
                         <TextBlock x:Name="ControlsIntro" TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
                         <StackPanel x:Name="ControlsList" Spacing="8" />
+                        <!-- one control's details (after the PIN) -->
+                        <StackPanel x:Name="ControlDetail" Spacing="12" Visibility="Collapsed">
+                            <HyperlinkButton x:Name="DetailBack" Click="DetailBack_Click" Padding="0">
+                                <StackPanel Orientation="Horizontal" Spacing="6">
+                                    <FontIcon Glyph="&#xE72B;" FontSize="12" />
+                                    <TextBlock Text="All IT controls" />
+                                </StackPanel>
+                            </HyperlinkButton>
+                            <TextBlock x:Name="DetailTitle" Style="{StaticResource SubtitleTextBlockStyle}" TextWrapping="Wrap" />
+                            <TextBlock x:Name="DetailIntro" TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                            <StackPanel x:Name="DetailRows" Spacing="0" />
+                            <TextBlock x:Name="DetailNote" TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                        </StackPanel>
                     </StackPanel>
 
                     <!-- Tools (only the ones IT switched on; the service runs them) -->

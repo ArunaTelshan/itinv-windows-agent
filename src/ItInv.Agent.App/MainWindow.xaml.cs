@@ -86,6 +86,7 @@ public sealed partial class MainWindow : Window
         HelpPage.Visibility = page == "help" ? Visibility.Visible : Visibility.Collapsed;
         SetupPage.Visibility = page == "setup" ? Visibility.Visible : Visibility.Collapsed;
         if (page == "health") RenderHealth();
+        if (page == "controls") HideDetail();
     }
 
     // ── refresh ────────────────────────────────────────────────────────────────────────────────────
@@ -292,10 +293,24 @@ public sealed partial class MainWindow : Window
             : list.Count == 0
             ? "Your IT team does not manage any controls on this PC."
             : "Your IT team manages these on this PC. They apply to everyone who uses it.";
+        var withDetails = (_info?["details_for"] as JsonArray)?.Select(n => n is JsonValue v && v.TryGetValue(out string? x) ? x ?? "" : "").ToHashSet() ?? [];
         foreach (var c in list)
         {
             var p = new StackPanel { Spacing = 2 };
-            p.Children.Add(new TextBlock { Text = J.S(c, "title"), FontWeight = FontWeights.SemiBold });
+            string key = J.S(c, "key"), title = J.S(c, "title");
+            if (withDetails.Contains(key))
+            {
+                // the card opens this control's details (behind IT's PIN)
+                var head = new Grid();
+                head.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                head.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                head.Children.Add(new TextBlock { Text = title, FontWeight = FontWeights.SemiBold });
+                var more = new FontIcon { Glyph = "\uE76C", FontSize = 12, VerticalAlignment = VerticalAlignment.Center, Foreground = Res("TextFillColorSecondaryBrush") };
+                Grid.SetColumn(more, 1);
+                head.Children.Add(more);
+                p.Children.Add(head);
+            }
+            else p.Children.Add(new TextBlock { Text = title, FontWeight = FontWeights.SemiBold });
             p.Children.Add(new TextBlock { Text = J.S(c, "text"), TextWrapping = TextWrapping.Wrap, Foreground = Res("TextFillColorSecondaryBrush") });
             long until = J.L(c, "paused_until");
             if (until > DateTimeOffset.UtcNow.ToUnixTimeSeconds())
@@ -304,8 +319,109 @@ public sealed partial class MainWindow : Window
                 p.Children.Add(new TextBlock { Text = "Paused by IT until " + t.ToString("ddd d MMM") + " " + t.ToString("t"), Margin = new Thickness(0, 4, 0, 0),
                                                Foreground = Res("SystemFillColorCautionBrush") });
             }
-            ControlsList.Children.Add(Card(p));
+            if (withDetails.Contains(key))
+            {
+                var b = new Button
+                {
+                    Content = p, HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Stretch,
+                    Padding = new Thickness(16, 12, 16, 12), CornerRadius = new CornerRadius(8),
+                };
+                Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(b, title + " - details");
+                b.Click += (_, _) => OpenDetails(key, title);
+                ControlsList.Children.Add(b);
+            }
+            else ControlsList.Children.Add(Card(p));
         }
+    }
+
+    /// <summary>The details the service handed over after the PIN; kept only while this window is open.</summary>
+    private JsonObject? _details;
+
+    private async void OpenDetails(string key, string title)
+    {
+        if (_details is null)
+        {
+            string mode = J.S(_info, "details_pin");
+            if (mode == "off")
+            {
+                var r = await ServiceClient.Call(new JsonObject { ["cmd"] = "details", ["pin"] = "" });
+                if (!r.Ok) { await Say(title, J.S(r.Data, "error") is { Length: > 0 } e ? e : r.Message); return; }
+                _details = r.Data?["details"] as JsonObject;
+            }
+            else
+            {
+                var box = new PasswordBox { PlaceholderText = "PIN", MaxLength = 8, InputScope = new Microsoft.UI.Xaml.Input.InputScope { Names = { new Microsoft.UI.Xaml.Input.InputScopeName(Microsoft.UI.Xaml.Input.InputScopeNameValue.NumericPin) } } };
+                var err = new TextBlock { TextWrapping = TextWrapping.Wrap, Foreground = Res("SystemFillColorCriticalBrush"), Visibility = Visibility.Collapsed };
+                var body = new StackPanel { Spacing = 10 };
+                body.Children.Add(new TextBlock { Text = "The details are for your IT team. Ask them for the PIN.", TextWrapping = TextWrapping.Wrap });
+                body.Children.Add(box);
+                body.Children.Add(err);
+                var dlg = new ContentDialog
+                {
+                    Title = "IT controls - details", Content = body, PrimaryButtonText = "Open", CloseButtonText = "Cancel",
+                    DefaultButton = ContentDialogButton.Primary, XamlRoot = Content.XamlRoot,
+                };
+                dlg.PrimaryButtonClick += async (d, a) =>
+                {
+                    var wait = a.GetDeferral();
+                    try
+                    {
+                        var r = await ServiceClient.Call(new JsonObject { ["cmd"] = "details", ["pin"] = box.Password });
+                        if (r.Ok && r.Data?["details"] is JsonObject got) { _details = got; return; }
+                        a.Cancel = true;
+                        err.Text = J.S(r.Data, "error") is { Length: > 0 } e ? e : r.Message;
+                        err.Visibility = Visibility.Visible;
+                        box.Password = "";
+                        box.Focus(FocusState.Programmatic);
+                    }
+                    finally { wait.Complete(); }
+                };
+                if (await dlg.ShowAsync() != ContentDialogResult.Primary || _details is null) return;
+            }
+        }
+        ShowDetail(key, title);
+    }
+
+    private void ShowDetail(string key, string title)
+    {
+        var d = _details?[key];
+        DetailTitle.Text = title;
+        DetailIntro.Text = J.S(d, "intro");
+        DetailNote.Text = J.S(d, "note");
+        DetailNote.Visibility = DetailNote.Text == "" ? Visibility.Collapsed : Visibility.Visible;
+        DetailRows.Children.Clear();
+        var rows = (d?["rows"] as JsonArray)?.OfType<JsonObject>().ToList() ?? [];
+        if (rows.Count == 0) DetailRows.Children.Add(new TextBlock { Text = "Nothing to show for this control yet.", Foreground = Res("TextFillColorSecondaryBrush") });
+        foreach (var r in rows)
+        {
+            var g = new Grid { ColumnSpacing = 16, Padding = new Thickness(0, 8, 0, 8), BorderThickness = new Thickness(0, 0, 0, 1), BorderBrush = Res("CardStrokeColorDefaultBrush") };
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            g.Children.Add(new TextBlock { Text = J.S(r, "l"), TextWrapping = TextWrapping.Wrap, Foreground = Res("TextFillColorSecondaryBrush") });
+            var v = new TextBlock { Text = J.S(r, "v"), TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true };
+            if (J.B(r, "warn")) v.Foreground = Res("SystemFillColorCautionBrush");
+            Grid.SetColumn(v, 1);
+            g.Children.Add(v);
+            DetailRows.Children.Add(g);
+        }
+        ControlsIntro.Visibility = Visibility.Collapsed;
+        ControlsList.Visibility = Visibility.Collapsed;
+        ControlDetail.Visibility = Visibility.Visible;
+    }
+
+    private void DetailBack_Click(object sender, RoutedEventArgs e) => HideDetail();
+
+    private void HideDetail()
+    {
+        ControlDetail.Visibility = Visibility.Collapsed;
+        ControlsIntro.Visibility = Visibility.Visible;
+        ControlsList.Visibility = Visibility.Visible;
+    }
+
+    private async Task Say(string title, string text)
+    {
+        var dlg = new ContentDialog { Title = title, Content = new TextBlock { Text = text, TextWrapping = TextWrapping.Wrap }, CloseButtonText = "OK", XamlRoot = Content.XamlRoot };
+        await dlg.ShowAsync();
     }
 
     // ── Tools ──────────────────────────────────────────────────────────────────────────────────────

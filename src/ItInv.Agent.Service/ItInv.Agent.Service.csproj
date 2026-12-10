@@ -9,7 +9,7 @@
     <Product>IT Inventory Agent</Product>
     <Company>IT Inventory Agent contributors</Company>
     <Copyright>Apache-2.0</Copyright>
-    <Version>0.3.0</Version>
+    <Version>0.4.0</Version>
     <InvariantGlobalization>true</InvariantGlobalization>
     <PublishAot>true</PublishAot>
     <IsAotCompatible>true</IsAotCompatible>
