@@ -4490,7 +4490,9 @@ function Invoke-AppControl {
     }
     if (-not (Test-Admin)) { return $null }
     $A  = ConvertFrom-Json ([string]$h.appctl_json)
+    Add-StepTime 'app control: start'
     $St = Read-AcState
+    Add-StepTime 'app control: reading its state'
     $state = [ordered]@{ applocker = [ordered]@{ status = 'none'; hash = $null; message = $null }; wdac = [ordered]@{ status = 'none'; rev = $null; message = $null }
                          appidsvc = $null; gpo_applocker = (Test-AcGpoAppLocker); windows = $null }
     try {
@@ -4533,6 +4535,7 @@ function Invoke-AppControl {
         }
         Read-AcGroupAudit $St
     } catch { Write-Log ('App control: exemption groups: {0}' -f (Get-InnerMessage $_)) 'WARN' }
+    Add-StepTime 'app control: exemption groups'
     # (before the rules: an Allowlist names this PC's group SIDs - agent 1.38.0)
     $al = $A.applocker
     $wd = $A.wdac
@@ -4605,6 +4608,7 @@ function Invoke-AppControl {
         }
     }
 
+    Add-StepTime 'app control: AppLocker'
     # App Control for Business
     $wd = $A.wdac
     $roles = @{}
@@ -4661,6 +4665,7 @@ function Invoke-AppControl {
 
     }   # program rules not paused
 
+    Add-StepTime 'app control: App Control for Business'
     # Device control (agent 1.41.0): USB drives
     if ($devOff) {
         if ($A.devctl) { $state.devctl = [ordered]@{ status = 'paused'; mode = [string]$A.devctl.storage } }
@@ -4669,12 +4674,14 @@ function Invoke-AppControl {
         catch { $state.devctl = [ordered]@{ status = 'failed'; message = (Get-InnerMessage $_) }; Write-Log ('Device control: {0}' -f $state.devctl.message) 'WARN' }
     }
 
+    Add-StepTime 'device control'
     # Trusted folders (agent 1.45.0): who besides administrators may write to them
     if ($A.folders) {
         try { $state.folders = @(Get-AcFolderChecks $A.folders $St) }
         catch { Write-Log ('App control: the trusted folders could not be checked ({0}).' -f (Get-InnerMessage $_)) 'WARN' }
     } else { $St.Remove('folders_chk') }
 
+    Add-StepTime 'app control: trusted folders'
     # "Blocked - request access" notice (agent 1.39.0): where its link goes, and the task that shows it
     try {
         $dcBlock = [bool]($state.devctl -and $state.devctl.status -eq 'applied' -and (Test-DcRefuses $A.devctl))
@@ -4694,6 +4701,7 @@ function Invoke-AppControl {
         Sync-AcNoticeShortcut $St
     } catch { Write-Log ('Start menu entry: {0}' -f (Get-InnerMessage $_)) 'WARN' }
 
+    Add-StepTime 'app control: notice + Start menu entry'
     # What ran since the last look
     $entries = @{}
     $max = [Math]::Max(50, [Math]::Min(1000, [int]$A.max))
@@ -4758,6 +4766,7 @@ function Invoke-AppControl {
         $newCur[$AcLogCi] = $got.last
     }
 
+    Add-StepTime 'app control: reading what ran'
     # the files: hash / signature once per build; the most important entries first
     $order = @{ blocked = 0; would_block = 1; admin = 2; other = 3; allowed = 4 }
     $list = @($entries.Values | Sort-Object { $order[[string]$_.res] }, { $_.last } | Select-Object -First $max)
@@ -4770,6 +4779,7 @@ function Invoke-AppControl {
         else { $e.file = [ordered]@{ name = (Split-Path -Leaf $e.path) } }
     }
 
+    Add-StepTime 'app control: checking the files'
     # tell the server (what was applied: when it changed, or every 6 hours; what ran: always)
     $usb = $null; $usbSig = $null
     if ($state.devctl -and $state.devctl.Contains('devices')) { $usb = @($state.devctl.devices); $usbSig = $state.devctl.dev_sig; $state.devctl.Remove('devices'); $state.devctl.Remove('dev_sig') }
@@ -4795,6 +4805,7 @@ function Invoke-AppControl {
         foreach ($k in $newCur.Keys) { $cur[$k] = $newCur[$k] }      # nothing to report from those
         $St['cursor'] = $cur
     }
+    Add-StepTime 'app control: sending'
     Save-AcState $St
     return $state
 }
@@ -7706,6 +7717,26 @@ function Get-ServerScript([switch]$AllowSame) {
 # A newer version on the server: fetch it (signed), replace the installed copy and
 # let the NEW copy do this run. Returns $null when there is nothing to do.
 # One agent run at a time on this PC: a check-in never overlaps a full run
+# Check-in step times (agent 1.55.0): a slow check-in logs which steps took the time
+$Script:StepLog = $null
+function Start-StepTimes {
+    $Script:StepLog = New-Object System.Collections.ArrayList
+    $Script:StepSw  = [Diagnostics.Stopwatch]::StartNew()
+    $Script:StepAll = [Diagnostics.Stopwatch]::StartNew()
+}
+function Add-StepTime([string]$Name) {
+    if ($null -eq $Script:StepLog) { return }
+    $t = $Script:StepSw.Elapsed.TotalSeconds
+    $Script:StepSw.Restart()
+    if ($t -ge 0.5) { [void]$Script:StepLog.Add(('{0} {1:N1} s' -f $Name, $t)) }
+}
+function Write-StepTimes([string]$What) {
+    if ($null -eq $Script:StepLog) { return }
+    $all = $Script:StepAll.Elapsed.TotalSeconds
+    if ($all -ge 20) { Write-Log ('{0} took {1:N0} s: {2}.' -f $What, $all, ($Script:StepLog -join ', ')) }
+    $Script:StepLog = $null
+}
+
 function Enter-AgentLock([int]$WaitSeconds) {
     if (-not $Script:AgentMutex) { $Script:AgentMutex = New-Object Threading.Mutex($false, 'Global\it-inventory-agent') }
     try { $Script:HaveLock = $Script:AgentMutex.WaitOne([TimeSpan]::FromSeconds($WaitSeconds)) }
@@ -7786,6 +7817,30 @@ function Get-AgentServiceHeader {
 # how to reach IT) is kept in app-info.json in this folder (SYSTEM and administrators only). The Windows service
 # reads it for the app; the app never reads this folder itself. No block from the server = the file goes.
 $AppInfoFile = Join-Path $Cfg.Dir 'app-info.json'
+# Self-service tools (agent 1.56.0): the Windows service runs the ones IT switched on (the "tools" list in the
+# signed app block above) for the person at the PC, and leaves one small record per run in tool-runs\ (this
+# folder: SYSTEM and administrators only). They go to the inventory with the check-in, then are deleted.
+$ToolRunsDir = Join-Path $Cfg.Dir 'tool-runs'
+function Send-ToolRuns {
+    if (-not (Test-Path -LiteralPath $ToolRunsDir)) { return }
+    $files = @(Get-ChildItem -LiteralPath $ToolRunsDir -Filter '*.json' -File -ErrorAction SilentlyContinue |
+               Where-Object { -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) } | Sort-Object Name | Select-Object -First 50)
+    if (-not $files.Count) { return }
+    $runs = @(); $done = @()
+    foreach ($f in $files) {
+        if ($f.Length -le 4096) {
+            $r = Try-Get { Get-Content -LiteralPath $f.FullName -Raw -ErrorAction Stop | ConvertFrom-Json }
+            if ($r -and $r.tool -and $r.key) { $runs += $r }
+        }
+        $done += $f.FullName
+    }
+    if ($runs.Count) {
+        $resp = (Invoke-Server 'api/agent/checkin.php' 'POST' (@{ tool_runs = @($runs) } | ConvertTo-Json -Depth 4 -Compress) $Script:Base 60).Content | ConvertFrom-Json
+        if (-not $resp.ok) { return }
+    }
+    foreach ($p in $done) { Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue }
+}
+
 function Update-AppInfo {
     $h = $Script:Hello
     if (-not $h -or $h.auth -ne 'device' -or -not (Test-Admin)) { return }
@@ -7943,6 +7998,7 @@ function Invoke-CheckIn {
         if (-not $got) { return $true }
     } elseif (-not (Enter-AgentLock 0)) { return $true }        # a full run is busy - it does the work
     try {
+        Start-StepTimes
         $st = Read-State
         # A longer check-in interval for this PC's site (Settings): not due yet = no network at all
         $ci = [int]$st['net_checkin']
@@ -7958,6 +8014,7 @@ function Invoke-CheckIn {
         $Script:QuietNet = $true
         $Script:Base = Find-Server
         $Script:QuietNet = $false
+        Add-StepTime 'contacting the server'
         if (-not $Script:Base) {
             # offline: admin rights granted until a time still end on time; application control
             # pauses end on time too, and emergency notices are looked for at the emergency locations
@@ -7978,13 +8035,14 @@ function Invoke-CheckIn {
         if ($Script:Hello.update) {
             Exit-AgentLock
             $h = Update-BeforeRun $false $true
-            if ($null -ne $h) { return $h }
+            if ($null -ne $h) { $Script:StepLog = $null; return $h }
             # not updated (refused, or tried less than 6 hours ago): carry on with this version
             if (-not (Enter-AgentLock 120)) { return $true }
         }
         if ($overdue) {
             Exit-AgentLock
             Write-Log $(if ($st['full_pending']) { 'Check-in: sending the full report that was put off.' } else { 'Check-in: the last full report is overdue - sending one now.' })
+            $Script:StepLog = $null
             return (Invoke-Report -Now)
         }
         $ok      = $true
@@ -8009,25 +8067,36 @@ function Invoke-CheckIn {
                 }
             }
         }
+        Add-StepTime 'policies'
         # Local admin password: change it when due, asked for, or used (agent 1.14.0)
         $null = Invoke-LapsCycle
+        Add-StepTime 'LAPS'
         # Application control: apply / undo its rules, send what ran (agent 1.31.0)
         try { $null = Invoke-AppControl } catch { Write-Log ('App control: {0}' -f (Get-InnerMessage $_)) 'WARN' }
+        Add-StepTime 'app control: saving its state'
         # Web control: browser options, the filter and its lists, the guard task (agent 1.48.0)
         try { Invoke-WebControl } catch { Write-Log ('Web control: {0}' -f (Get-InnerMessage $_)) 'WARN' }
+        Add-StepTime 'web control'
         # The Windows agent service, when the inventory rolls it out to this PC (agent 1.53.0)
         try { Invoke-ServiceMove } catch { Write-Log ('Windows service: {0}' -f (Get-InnerMessage $_)) 'WARN' }
+        Add-StepTime 'Windows service'
         # The desktop app's view of this PC, for the Windows service (agent 1.54.0)
         try { Update-AppInfo } catch { Write-Log ('Desktop app: {0}' -f (Get-InnerMessage $_)) 'WARN' }
+        # ... and the records of the tools it ran (agent 1.56.0)
+        try { Send-ToolRuns } catch { Write-Log ('Desktop app tools: the records could not be sent ({0}); they go with the next check-in.' -f (Get-InnerMessage $_)) 'WARN' }
+        Add-StepTime 'desktop app'
         # a local administrator's request the server block did not cover (older server)
         if (Test-Path $AcRequestFile) { try { Invoke-AcOffline -NoUrls } catch { } }
         # self-check about once an hour: tasks, folder permissions, its own script (agent 1.35.0)
         try { Invoke-AgentHealth } catch { Write-Log ('Self-check: {0}' -f (Get-InnerMessage $_)) 'WARN' }
+        Add-StepTime 'self-check'
         # Software actions (uninstall / install / update) - then the software list goes too
         $sw = $false
         try { $sw = Invoke-SoftwareActions } catch { Write-Log ('Software actions: {0}' -f $_.Exception.Message) 'WARN' }
+        Add-StepTime 'software actions'
         # Scripts from the library, approved with the offline recovery key (agent 1.25.0)
         try { if (Invoke-ScriptRuns) { $sw = $true } } catch { Write-Log ('Scripts: {0}' -f $_.Exception.Message) 'WARN' }
+        Add-StepTime 'scripts'
         # A status update (only what changed): every quick_minutes, and straight after a
         # policy or a software action changed something, so the console shows it
         $qm = [int]$Script:Hello.quick_minutes
@@ -8041,8 +8110,9 @@ function Invoke-CheckIn {
                 }
             }
         }
+        Add-StepTime 'status update'
         return $ok
-    } finally { Exit-AgentLock }
+    } finally { Write-StepTimes 'Check-in'; Exit-AgentLock }
 }
 
 # The status update from the check-in (Windows, disks, network, security, management)

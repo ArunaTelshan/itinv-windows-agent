@@ -1,9 +1,9 @@
 {
-    "manifest":  "{\"format\":\"itinv-agent-code-1\",\"product\":\"it-inventory-agent\",\"version\":\"1.54.0\",\"sha256\":\"f623e8cea24349028db9bd117057f71ae328b033ffe1c8ca70f6c7b719de4579\",\"size\":515327,\"signed\":\"2026-12-09T17:03:35Z\"}",
+    "manifest":  "{\"format\":\"itinv-agent-code-1\",\"product\":\"it-inventory-agent\",\"version\":\"1.56.0\",\"sha256\":\"84ed2dfc0d641b2e58e7588acf39dd2aeeb9e260ff61cae818bea4314fcc8dfc\",\"size\":518893,\"signed\":\"2026-12-10T15:20:46Z\"}",
     "sigs":  [
                  {
                      "key":  "1c0842e793eb3b71b601cd70958ea7ed800bbb19d2700659bb7991d732bdf46f",
-                     "sig":  "p832k0QDhg/FFQyC4vHVYyYy9LRU/A5v2ykjxHIv+4KVZ6chTbRDiwOVuI9A35j9ylHrJ0sUAdyYbR4ifNCbXfp+ldijFBP/qkrehV/Xm083r5IyMz16D8I+/c15G/cWfraYWlkVVZlulp6W6pIg2Zq1zp6KyCFCKWixX2yCzOR1aClpgPxN5lz6HNxYNgCzXBUwxuJ7W5U4N4QE52DKA0fSD5K4uq9KlaDoCKlI5caOa/BcJCWbdbf8RHON/rq2mwoiz4uReh+IiQtFh7+ADzKwcpx0ruZmMpJPN/ROBkOwv542V5FV/FnDdKqcRcouyrBVYVbC4+PIx1tuf41iFWV8miAf/+1362PWTBUkZbO2iYQE24fOCC+sv80if2aczBzMAP6d2QD74c9EUeAs7Mtf+vKQ2IGvhibIbqE9YvauPSvUkmau7XokMd3D2MJrvVH12d7mI1wXwAJL8v7r3DwWLnO/EoKeU4h41hfgI2UPVMG8vtSeeOsxZSr35DA4"
+                     "sig":  "UDyGCX8iDF5UfR44M1I8nJgcJtJvzWVov82WRQ3eoPmdcazgTztntyA+Ar0Mjffk3F5dIP2RWumIc23Pjda5lnDCfskyDz9TBoef0NiFZUwmZju2xf3uk/H4cFb5dTI4Tj1IYQqOfKqTw7rkWyBaapE2HeObMuWR+Tw2oRvAaS4EvgRG59Plx/ofyXunFyLpZP2s+0UZcWuxI/qP094MhKAxS/QyxHMzyfq76mpZ9Phk6Yaw/jUm+o9dppfmFc2NHALmdaqzFc8z8XvgC/swi3wCdlYTynJwsYOPcSdmV5uFhZEWkQSKAokIo3Wm8N7/12iw7fkUOzpY3ELBx7LuTuTklxquq1Kjc64CvXqFNoQ5eqLpSxdGeRb0j07202SrYdJYdh+XFcLzxsTlWLGysl+as8HVGN++V3nfUPEA78sKf5fESuQTpKN39JCjGHHyTOaN+XB7jWPu8fNr6lhH9L+elJJ5bBdlaRRKP5KrukkMWXj93EED1yPXmCMZ7jTa"
                  }
              ]
 }
