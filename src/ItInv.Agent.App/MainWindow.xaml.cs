@@ -81,6 +81,7 @@ public sealed partial class MainWindow : Window
         _page = page;
         PcPage.Visibility = page == "pc" ? Visibility.Visible : Visibility.Collapsed;
         ControlsPage.Visibility = page == "controls" ? Visibility.Visible : Visibility.Collapsed;
+        ToolsPage.Visibility = page == "tools" ? Visibility.Visible : Visibility.Collapsed;
         HealthPage.Visibility = page == "health" ? Visibility.Visible : Visibility.Collapsed;
         HelpPage.Visibility = page == "help" ? Visibility.Visible : Visibility.Collapsed;
         SetupPage.Visibility = page == "setup" ? Visibility.Visible : Visibility.Collapsed;
@@ -157,6 +158,7 @@ public sealed partial class MainWindow : Window
 
         RenderDetails(_info, J.T(reply, "updated"));
         RenderControls();
+        RenderTools();
         RenderHelp();
         if (_page == "health") RenderHealth();
     }
@@ -304,6 +306,123 @@ public sealed partial class MainWindow : Window
             }
             ControlsList.Children.Add(Card(p));
         }
+    }
+
+    // ── Tools ──────────────────────────────────────────────────────────────────────────────────────
+
+    /// <summary>The tools the service knows (the same ids as the service and the inventory), in plain words.</summary>
+    private static readonly (string Id, string Title, string Text, string? Ask)[] ToolDefs =
+    [
+        ("temp", "Free up space", "Deletes temporary files more than a day old: yours and Windows' own, including old Windows Update downloads.", null),
+        ("dns", "Fix websites that will not open", "Clears the stored addresses of websites (the DNS cache), for when a site moved or will not load.", null),
+        ("network", "Reset the network connection", "Gets a new network address and registers this PC again.",
+            "You will be offline for a few seconds, and calls or downloads in progress may stop."),
+        ("spooler", "Restart printing", "Restarts Windows' printing service, for when printing hangs.", null),
+        ("printjobs", "Clear stuck print jobs", "Deletes every print job waiting on this PC and restarts printing.",
+            "Every waiting print job on this PC is deleted, also other people's. Print again what you still need."),
+        ("time", "Correct the clock", "Sets this PC's time from its time server.", null),
+        ("winupdate", "Repair Windows Update", "Resets Windows Update's download folders, for when updates keep failing.",
+            "This takes a few minutes. Restart the PC afterwards, then check for updates again."),
+        ("gpupdate", "Apply company settings now", "Fetches and applies this PC's Group Policy settings now (PCs in a company domain).", null),
+        ("audio", "Restart sound", "Restarts Windows' audio services, for when there is no sound.", null),
+    ];
+
+    private readonly Dictionary<string, (Button Run, TextBlock Result)> _toolUi = [];
+    private string _toolsShown = "";
+    private bool _toolPolling;
+
+    private void RenderTools()
+    {
+        var on = (_info?["tools"] as JsonArray)?.Select(n => n is JsonValue v && v.TryGetValue(out string? x) ? x ?? "" : "").ToHashSet() ?? [];
+        var list = ToolDefs.Where(t => on.Contains(t.Id)).ToList();
+        NavTools.Visibility = list.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+        if (list.Count == 0 && _page == "tools") { Nav.SelectedItem = NavPc; ShowPage("pc"); }
+
+        // build the cards when the list changes; otherwise only their results
+        var sig = string.Join(",", list.Select(t => t.Id));
+        if (sig != _toolsShown)
+        {
+            _toolsShown = sig;
+            _toolUi.Clear();
+            ToolsList.Children.Clear();
+            foreach (var t in list)
+            {
+                var g = new Grid { ColumnSpacing = 16 };
+                g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                var p = new StackPanel { Spacing = 2 };
+                p.Children.Add(new TextBlock { Text = t.Title, FontWeight = FontWeights.SemiBold, TextWrapping = TextWrapping.Wrap });
+                p.Children.Add(new TextBlock { Text = t.Text, TextWrapping = TextWrapping.Wrap, Foreground = Res("TextFillColorSecondaryBrush") });
+                var result = new TextBlock { TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 4, 0, 0), Visibility = Visibility.Collapsed };
+                p.Children.Add(result);
+                var run = new Button { Content = "Run", VerticalAlignment = VerticalAlignment.Center, MinWidth = 80 };
+                var def = t;
+                run.Click += async (_, _) => await RunTool(def.Id, def.Title, def.Ask);
+                Grid.SetColumn(run, 1);
+                g.Children.Add(p);
+                g.Children.Add(run);
+                ToolsList.Children.Add(Card(g));
+                _toolUi[t.Id] = (run, result);
+            }
+        }
+        ShowToolResults();
+    }
+
+    /// <summary>Each tool's last run on this PC (since the service started), from the service's status.</summary>
+    private bool ShowToolResults()
+    {
+        bool running = false;
+        var states = _status?["tools"] as JsonObject;
+        foreach (var (id, ui) in _toolUi)
+        {
+            var s = states?[id];
+            string state = J.S(s, "state");
+            var at = J.T(s, "at");
+            ui.Run.IsEnabled = state != "running";
+            if (state == "") { ui.Result.Visibility = Visibility.Collapsed; continue; }
+            running |= state == "running";
+            ui.Result.Visibility = Visibility.Visible;
+            ui.Result.Foreground = Res(state == "failed" ? "SystemFillColorCautionBrush" : "TextFillColorPrimaryBrush");
+            ui.Result.Text = state == "running" ? "Running…"
+                           : (state == "ok" ? "Done" : "Did not work") + (at is not null ? " (" + at.Value.ToString("t") + ")" : "") + ": " + J.S(s, "message");
+        }
+        return running;
+    }
+
+    private async Task RunTool(string id, string title, string? ask)
+    {
+        if (ask is not null)
+        {
+            var dlg = new ContentDialog
+            {
+                Title = title, Content = new TextBlock { Text = ask, TextWrapping = TextWrapping.Wrap },
+                PrimaryButtonText = "Run", CloseButtonText = "Cancel", DefaultButton = ContentDialogButton.Close, XamlRoot = Content.XamlRoot,
+            };
+            if (await dlg.ShowAsync() != ContentDialogResult.Primary) return;
+        }
+        if (_toolUi.TryGetValue(id, out var ui)) { ui.Run.IsEnabled = false; ui.Result.Visibility = Visibility.Visible; ui.Result.Text = "Starting…"; }
+        var r = await ServiceClient.Call(new JsonObject { ["cmd"] = "tool", ["id"] = id });
+        if (!r.Ok)
+        {
+            if (ui.Result is not null) { ui.Run.IsEnabled = true; ui.Result.Foreground = Res("SystemFillColorCautionBrush"); ui.Result.Text = J.S(r.Data, "error") is { Length: > 0 } e ? e : r.Message; }
+            return;
+        }
+        if (_toolPolling) return;
+        _toolPolling = true;
+        try
+        {
+            // follow it until it ends (the longest, Repair Windows Update, takes a few minutes)
+            var until = DateTime.Now.AddMinutes(10);
+            while (DateTime.Now < until)
+            {
+                await Task.Delay(2000);
+                var s = await ServiceClient.Call("status");
+                if (!s.Ok) break;
+                _status = s.Data;
+                if (!ShowToolResults()) break;
+            }
+        }
+        finally { _toolPolling = false; }
     }
 
     // ── Health ─────────────────────────────────────────────────────────────────────────────────────

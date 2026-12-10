@@ -33,6 +33,9 @@
                 <NavigationViewItem Content="IT controls" Tag="controls">
                     <NavigationViewItem.Icon><FontIcon Glyph="&#xEA18;" /></NavigationViewItem.Icon>
                 </NavigationViewItem>
+                <NavigationViewItem x:Name="NavTools" Content="Tools" Tag="tools" Visibility="Collapsed">
+                    <NavigationViewItem.Icon><FontIcon Glyph="&#xE90F;" /></NavigationViewItem.Icon>
+                </NavigationViewItem>
                 <NavigationViewItem Content="Health" Tag="health">
                     <NavigationViewItem.Icon><FontIcon Glyph="&#xE95E;" /></NavigationViewItem.Icon>
                 </NavigationViewItem>
@@ -82,6 +85,14 @@
                         <TextBlock Text="IT controls" Style="{StaticResource TitleTextBlockStyle}" />
                         <TextBlock x:Name="ControlsIntro" TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
                         <StackPanel x:Name="ControlsList" Spacing="8" />
+                    </StackPanel>
+
+                    <!-- Tools (only the ones IT switched on; the service runs them) -->
+                    <StackPanel x:Name="ToolsPage" Spacing="14" Visibility="Collapsed">
+                        <TextBlock Text="Tools" Style="{StaticResource TitleTextBlockStyle}" />
+                        <TextBlock TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                   Text="Fixes for common problems, from your IT team. They work without administrator rights, and IT can see when one was used." />
+                        <StackPanel x:Name="ToolsList" Spacing="8" />
                     </StackPanel>
 
                     <!-- Health -->

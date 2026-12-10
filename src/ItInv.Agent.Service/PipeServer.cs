@@ -18,10 +18,11 @@ public sealed record Caller(string Sid, string Name, bool Admin, uint Pid, uint 
 ///  - the caller is identified by Windows: the account of the client process's token (pid from the pipe), cross-checked
 ///    with impersonation when the client allows it (a different real account is refused); a caller that can't be identified gets nothing;
 ///  - only fixed commands, one per connection, rate-limited per user, every call logged;
+///  - "tool" runs one of the fixed self-service tools IT switched on (<see cref="Tools"/>), never anything else;
 ///  - "setup" (connect a PC that has no agent to an inventory server) only for an elevated administrator, and only
 ///    while no agent is installed: pointing the agent at another server would hand that server control of the PC.
 /// </summary>
-public sealed class PipeServer(ILogger<PipeServer> log, EngineHost engine) : BackgroundService
+public sealed class PipeServer(ILogger<PipeServer> log, EngineHost engine, Tools tools) : BackgroundService
 {
     private readonly ConcurrentDictionary<string, DateTime> _lastTool = new();
     private static readonly string? OwnSid = WindowsIdentity.GetCurrent().User?.Value;
@@ -119,6 +120,17 @@ public sealed class PipeServer(ILogger<PipeServer> log, EngineHost engine) : Bac
         catch (JsonException) { return ("", ""); }
     }
 
+    /// <summary>The "tool" request's tool id (a short word; anything else matches no tool).</summary>
+    private static string ReadId(string line)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(line);
+            return doc.RootElement.TryGetProperty("id", out var v) && v.ValueKind == JsonValueKind.String && (v.GetString() ?? "").Length <= 20 ? v.GetString() ?? "" : "";
+        }
+        catch (JsonException) { return ""; }
+    }
+
     /// <summary>Who is on the other end, from Windows: (caller, null) or (null, reason).</summary>
     private static (Caller?, string?) Identify(NamedPipeServerStream s)
     {
@@ -174,6 +186,7 @@ public sealed class PipeServer(ILogger<PipeServer> log, EngineHost engine) : Bac
             case "status":
                 var st = engine.Status();
                 st["ok"] = true;
+                st["tools"] = tools.State();
                 return st;
             case "sync":
                 if (!Allow(who, "sync", TimeSpan.FromSeconds(10))) return Fail("Please wait a few seconds before trying again.");
@@ -181,6 +194,9 @@ public sealed class PipeServer(ILogger<PipeServer> log, EngineHost engine) : Bac
                 return new JsonObject { ["ok"] = ok, ["message"] = message };
             case "info":
                 return engine.AppInfo();
+            case "tool":
+                if (!Allow(who, "tool", TimeSpan.FromSeconds(3))) return Fail("Please wait a few seconds before trying again.");
+                return tools.Start(ReadId(line), who);
             case "setup":
                 if (!who.Admin) return Fail("Only an administrator can connect this PC: open the app as administrator.");
                 if (!Allow(who, "setup", TimeSpan.FromSeconds(10))) return Fail("Please wait a few seconds before trying again.");
