@@ -382,8 +382,12 @@ public sealed partial class MainWindow : Window
         ShowDetail(key, title);
     }
 
+    private string _detailKey = "", _detailTitle = "";
+
     private void ShowDetail(string key, string title)
     {
+        _detailKey = key; _detailTitle = title;
+        DetailPause.Visibility = J.B(_info, "can_pause") ? Visibility.Visible : Visibility.Collapsed;
         var d = _details?[key];
         DetailTitle.Text = title;
         DetailIntro.Text = J.S(d, "intro");
@@ -410,6 +414,50 @@ public sealed partial class MainWindow : Window
     }
 
     private void DetailBack_Click(object sender, RoutedEventArgs e) => HideDetail();
+
+    private static readonly (int Minutes, string Label)[] PauseTimes =
+        [(15, "15 minutes"), (30, "30 minutes"), (60, "1 hour"), (180, "3 hours"), (480, "8 hours"), (1440, "24 hours")];
+
+    /// <summary>Pause this control on this PC with a code from IT (the PC's asset page, Policies tab).</summary>
+    private async void DetailPause_Click(object sender, RoutedEventArgs e)
+    {
+        string area = _detailKey, title = _detailTitle;
+        var time = new ComboBox { Header = "For", HorizontalAlignment = HorizontalAlignment.Stretch };
+        foreach (var (_, label) in PauseTimes) time.Items.Add(label);
+        time.SelectedIndex = 2;
+        var code = new TextBox { Header = "Pause code from IT", PlaceholderText = "8 digits", MaxLength = 9,
+                                 InputScope = new Microsoft.UI.Xaml.Input.InputScope { Names = { new Microsoft.UI.Xaml.Input.InputScopeName(Microsoft.UI.Xaml.Input.InputScopeNameValue.Number) } } };
+        var err = new TextBlock { TextWrapping = TextWrapping.Wrap, Foreground = Res("SystemFillColorCriticalBrush"), Visibility = Visibility.Collapsed };
+        var body = new StackPanel { Spacing = 12 };
+        body.Children.Add(new TextBlock { TextWrapping = TextWrapping.Wrap,
+            Text = "IT makes the code on this PC's page in the inventory (Policies tab), for this control and this length of time. It works for about 15 minutes. The control comes back on by itself." });
+        body.Children.Add(time);
+        body.Children.Add(code);
+        body.Children.Add(err);
+        string done = "";
+        var dlg = new ContentDialog
+        {
+            Title = "Pause " + title, Content = body, PrimaryButtonText = "Pause", CloseButtonText = "Cancel",
+            DefaultButton = ContentDialogButton.Primary, XamlRoot = Content.XamlRoot,
+        };
+        dlg.PrimaryButtonClick += async (d, a) =>
+        {
+            var wait = a.GetDeferral();
+            try
+            {
+                int mins = PauseTimes[Math.Max(0, time.SelectedIndex)].Minutes;
+                var r = await ServiceClient.Call(new JsonObject { ["cmd"] = "pause", ["area"] = area, ["minutes"] = mins.ToString(System.Globalization.CultureInfo.InvariantCulture), ["code"] = code.Text.Trim() });
+                if (r.Ok) { done = J.S(r.Data, "message"); return; }
+                a.Cancel = true;
+                err.Text = J.S(r.Data, "error") is { Length: > 0 } m ? m : r.Message;
+                err.Visibility = Visibility.Visible;
+            }
+            finally { wait.Complete(); }
+        };
+        if (await dlg.ShowAsync() != ContentDialogResult.Primary || done == "") return;
+        await Say(title + " paused", done);
+        Refresh();
+    }
 
     private void HideDetail()
     {
@@ -441,6 +489,10 @@ public sealed partial class MainWindow : Window
             "This takes a few minutes. Restart the PC afterwards, then check for updates again."),
         ("gpupdate", "Apply company settings now", "Fetches and applies this PC's Group Policy settings now (PCs in a company domain).", null),
         ("audio", "Restart sound", "Restarts Windows' audio services, for when there is no sound.", null),
+        ("sfc", "Repair Windows files", "Checks Windows' own system files and repairs damaged ones (sfc /scannow), for when Windows behaves oddly or crashes.",
+            "This takes 10 to 30 minutes. You can keep working meanwhile; the result shows here."),
+        ("chkdsk", "Check the disk for errors", "Checks the Windows drive for file system errors and bad sectors (chkdsk /f /r) at the next restart, and shows the result here afterwards.",
+            "The check runs at the next restart, before Windows starts, and can take an hour or more on a large disk. Do not switch the PC off while it runs."),
     ];
 
     private readonly Dictionary<string, (Button Run, TextBlock Result)> _toolUi = [];
@@ -528,7 +580,7 @@ public sealed partial class MainWindow : Window
         try
         {
             // follow it until it ends (the longest, Repair Windows Update, takes a few minutes)
-            var until = DateTime.Now.AddMinutes(10);
+            var until = DateTime.Now.AddMinutes(60);     // Repair Windows files can take half an hour
             while (DateTime.Now < until)
             {
                 await Task.Delay(2000);

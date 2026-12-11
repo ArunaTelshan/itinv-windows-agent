@@ -196,10 +196,13 @@ public sealed class PipeServer(ILogger<PipeServer> log, EngineHost engine, Tools
                 var (ok, message) = engine.Sync();
                 return new JsonObject { ["ok"] = ok, ["message"] = message };
             case "info":
-                return Details.ForApp(engine.AppInfo());
+                return details.ForApp(engine.AppInfo());
             case "details":
                 if (!Allow(who, "details", TimeSpan.FromSeconds(1))) return Fail("Please wait a moment before trying again.");
                 return details.Get(ReadString(line, "pin", 16), who);
+            case "pause":
+                if (!Allow(who, "pause", TimeSpan.FromSeconds(2))) return Fail("Please wait a moment before trying again.");
+                return details.Pause(ReadString(line, "area", 20), int.TryParse(ReadString(line, "minutes", 6), out var mins) ? mins : 0, ReadString(line, "code", 16), who);
             case "tool":
                 if (!Allow(who, "tool", TimeSpan.FromSeconds(3))) return Fail("Please wait a few seconds before trying again.");
                 return tools.Start(ReadId(line), who);

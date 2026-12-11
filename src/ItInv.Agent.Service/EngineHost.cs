@@ -21,6 +21,7 @@ public sealed partial class EngineHost(ILogger<EngineHost> log) : BackgroundServ
     private readonly SemaphoreSlim _wake = new(0, 1);
     private DateTime _nextSetup = DateTime.MinValue;
     private DateTime _lastSync = DateTime.MinValue;
+    private bool _again;
     private int _fails;
     private bool _syncing;
 
@@ -212,14 +213,15 @@ public sealed partial class EngineHost(ILogger<EngineHost> log) : BackgroundServ
     /// "Sync now" from the desktop app: a check-in of the installed agent (the same as its "check in now" wake),
     /// at most once a minute for the whole PC. Returns a message for the person.
     /// </summary>
-    public (bool ok, string message) Sync()
+    public (bool ok, string message) Sync(bool force = false)
     {
         var agent = Agent;
         if (agent is null) return (false, State == "installing" ? "The agent is still being installed." : "The agent is not installed yet.");
         lock (_gate)
         {
-            if (_syncing) return (true, "A sync is already running.");
-            if (DateTime.UtcNow - _lastSync < TimeSpan.FromMinutes(1)) return (false, "A sync ran less than a minute ago. Please wait a moment.");
+            // a forced sync (a pause from the app) while one runs: one more right after it, so the change is seen
+            if (_syncing) { if (force) _again = true; return (true, "A sync is already running."); }
+            if (!force && DateTime.UtcNow - _lastSync < TimeSpan.FromMinutes(1)) return (false, "A sync ran less than a minute ago. Please wait a moment.");
             _syncing = true;
             _lastSync = DateTime.UtcNow;
         }
@@ -234,7 +236,12 @@ public sealed partial class EngineHost(ILogger<EngineHost> log) : BackgroundServ
                 log.LogInformation("Sync finished: {Result}", LastSyncResult);
             }
             catch (Exception e) { LastSyncResult = "failed"; log.LogWarning(e, "Sync failed"); }
-            finally { lock (_gate) _syncing = false; }
+            finally
+            {
+                bool again;
+                lock (_gate) { _syncing = false; again = _again; _again = false; }
+                if (again) Sync(force: true);
+            }
         });
         return (true, "Sync started: the policies are checked with the server now.");
     }

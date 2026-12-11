@@ -33,6 +33,8 @@ public sealed partial class Tools(ILogger<Tools> log, EngineHost engine)
         ["winupdate"] = TimeSpan.FromHours(1),
         ["gpupdate"] = TimeSpan.FromMinutes(5),
         ["audio"] = TimeSpan.FromMinutes(1),
+        ["sfc"] = TimeSpan.FromHours(1),
+        ["chkdsk"] = TimeSpan.FromHours(1),
     };
 
     private readonly ConcurrentDictionary<string, JsonObject> _last = new();
@@ -56,6 +58,12 @@ public sealed partial class Tools(ILogger<Tools> log, EngineHost engine)
     /// <summary>The last run of each tool since the service started: {id: {state, message, at, freed?}}.</summary>
     public JsonObject State()
     {
+        // a disk check set before a restart: its result (read in the background, once a minute at most)
+        if (DateTime.UtcNow - _diskChecked >= TimeSpan.FromMinutes(1))
+        {
+            _diskChecked = DateTime.UtcNow;
+            _ = Task.Run(() => { try { CheckDiskResult(); } catch (Exception e) { log.LogWarning(e, "chkdsk result"); } });
+        }
         var o = new JsonObject();
         foreach (var kv in _last) o[kv.Key] = kv.Value.DeepClone();
         return o;
@@ -96,6 +104,8 @@ public sealed partial class Tools(ILogger<Tools> log, EngineHost engine)
                 "winupdate" => RepairWindowsUpdate(),
                 "gpupdate" => GroupPolicy(),
                 "audio" => RestartAudio(),
+                "sfc" => RepairWindowsFiles(),
+                "chkdsk" => ScheduleDiskCheck(who),
                 _ => (false, "There is no such tool.", (long?)null),
             };
         }
@@ -255,6 +265,101 @@ public sealed partial class Tools(ILogger<Tools> log, EngineHost engine)
         return (true, "Sound was restarted.", null);
     }
 
+    /// <summary>System File Checker (sfc /scannow): Windows' own files checked and repaired from its store.</summary>
+    private static (bool, string, long?) RepairWindowsFiles()
+    {
+        var (code, output) = RunExe("sfc.exe", "/scannow", 3600, unicode: true);
+        if (code == -1) return (false, "The check did not finish within an hour and was stopped. Restart the PC and try again.", null);
+        var t = Regex.Replace(output, @"\s+", " ");
+        if (t.Contains("did not find any integrity violations", StringComparison.OrdinalIgnoreCase))
+            return (true, "Windows checked its system files: none is damaged.", null);
+        if (t.Contains("successfully repaired", StringComparison.OrdinalIgnoreCase))
+            return (true, "Windows found damaged system files and repaired them. Restart the PC to finish.", null);
+        if (t.Contains("unable to fix some", StringComparison.OrdinalIgnoreCase))
+            return (false, "Windows found damaged system files but could not repair some. Ask IT: the details are in Windows\\Logs\\CBS\\CBS.log.", null);
+        if (t.Contains("repair pending", StringComparison.OrdinalIgnoreCase))
+            return (false, "A repair is waiting for a restart. Restart the PC, then run this again.", null);
+        if (t.Contains("could not perform the requested operation", StringComparison.OrdinalIgnoreCase))
+            return (false, "Windows could not run the check now. Restart the PC and try again.", null);
+        var last = output.Split('\n').Select(l => l.Trim()).LastOrDefault(l => l.Length > 0) ?? "";
+        return (code == 0, (code == 0 ? "The check finished. " : "The check stopped (code " + code + "). ") + (last.Length > 160 ? last[..160] : last), null);
+    }
+
+    // ── Check the disk (chkdsk /x /f /r): the Windows drive is in use, so Windows checks it at the next restart,
+    //    before it starts. The result is in the Application log (Wininit, event 1001); the service reads it after
+    //    the restart and shows it like any other result (and records it for the inventory). ──
+
+    private string PendingFile => Path.Combine(engine.Agent?.Dir ?? Path.GetTempPath(), "tool-chkdsk-pending.json");
+    private DateTime _diskChecked = DateTime.MinValue;
+
+    private (bool, string, long?) ScheduleDiskCheck(Caller who)
+    {
+        var drive = (Path.GetPathRoot(Windir) ?? "C:\\").TrimEnd('\\');
+        // chkdsk asks whether to force a dismount and then whether to check at the next restart: yes to both
+        var (code, output) = RunExe("chkdsk.exe", drive + " /x /f /r", 120, input: "Y\r\nY\r\n");
+        var t = Regex.Replace(output, @"\s+", " ");
+        if (!t.Contains("next time the system restarts", StringComparison.OrdinalIgnoreCase) && code != 0)
+            return (false, "Windows could not set the disk check (code " + code + ").", null);
+        try
+        {
+            var o = new JsonObject { ["at"] = DateTimeOffset.UtcNow.ToUnixTimeSeconds(), ["by"] = who.Name, ["sid"] = who.Sid, ["drive"] = drive };
+            File.WriteAllText(PendingFile, o.ToJsonString());
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { log.LogWarning(e, "chkdsk: could not keep the pending check"); }
+        return (true, "The disk check of " + drive + " is set for the next restart. Restart when you can: it runs before Windows starts and can take an hour or more on a large disk. Do not switch the PC off while it runs. The result shows here afterwards.", null);
+    }
+
+    /// <summary>After the restart: the result of a disk check this service set, from Windows' log (once a minute at most).</summary>
+    private void CheckDiskResult()
+    {
+        JsonObject? p;
+        try { p = File.Exists(PendingFile) ? JsonNode.Parse(File.ReadAllText(PendingFile)) as JsonObject : null; }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException) { p = null; }
+        if (p is null) return;
+        long at = p["at"] is JsonValue v && v.TryGetValue(out long l) ? l : 0;
+        static string Str(JsonNode? n) => n is JsonValue x && x.TryGetValue(out string? s) ? s ?? "" : "";
+        var who = new Caller(Str(p["sid"]), Str(p["by"]), false, 0, 0, null, "");
+        var boot = DateTimeOffset.UtcNow.ToUnixTimeSeconds() - Environment.TickCount64 / 1000;
+        if (boot < at)
+        {
+            // not restarted yet
+            _last.TryAdd("chkdsk", new JsonObject { ["state"] = "ok", ["message"] = "The disk check is set for the next restart.", ["at"] = DateTimeOffset.FromUnixTimeSeconds(at).LocalDateTime.ToString("s") });
+            return;
+        }
+        var since = DateTimeOffset.FromUnixTimeSeconds(at).UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ss.000Z");
+        var (code, text) = RunExe("wevtutil.exe", "qe Application /q:\"*[System[Provider[@Name='Wininit'] and (EventID=1001) and TimeCreated[@SystemTime>='" + since + "']]]\" /f:text /c:1 /rd:true", 30);
+        bool ok;
+        string msg;
+        if (code == 0 && text.Contains("Chkdsk", StringComparison.OrdinalIgnoreCase))
+        {
+            (ok, msg) = DiskSummary(text);
+        }
+        else if (Environment.TickCount64 < 15 * 60 * 1000) return;     // Windows may still be writing it
+        else { ok = false; msg = "The disk check did not run at the restart (a key may have been pressed to skip it). Run it again if needed."; }
+        try { File.Delete(PendingFile); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+        _last["chkdsk"] = new JsonObject { ["state"] = ok ? "ok" : "failed", ["message"] = msg, ["at"] = DateTime.Now.ToString("s") };
+        log.LogInformation("tool chkdsk result for {User}: {Message}", who.Name, msg);
+        Record("chkdsk", who, ok, msg, null);
+    }
+
+    [GeneratedRegex(@"([\d,.]+) KB in bad sectors", RegexOptions.IgnoreCase)]
+    private static partial Regex BadSectors();
+
+    /// <summary>The disk check's result in plain words, from its report in the log.</summary>
+    private static (bool, string) DiskSummary(string report)
+    {
+        var t = Regex.Replace(report, @"\s+", " ");
+        long bad = 0;
+        var m = BadSectors().Match(t);
+        if (m.Success) long.TryParse(m.Groups[1].Value.Replace(",", "").Replace(".", ""), out bad);
+        string head = t.Contains("found no problems", StringComparison.OrdinalIgnoreCase) ? "The disk check found no problems."
+            : t.Contains("made corrections", StringComparison.OrdinalIgnoreCase) || t.Contains("fixed", StringComparison.OrdinalIgnoreCase) ? "The disk check found file system errors and fixed them."
+            : t.Contains("unable", StringComparison.OrdinalIgnoreCase) || t.Contains("cannot", StringComparison.OrdinalIgnoreCase) ? "The disk check found problems it could not fix. Ask IT."
+            : "The disk check ran.";
+        if (bad > 0) return (false, head + " The disk has " + bad.ToString("N0") + " KB in bad sectors: it may be failing. Back up your files and ask IT to replace it.");
+        return (!head.Contains("could not", StringComparison.Ordinal), head);
+    }
+
     // ── helpers ──────────────────────────────────────────────────────────────────────────────────
 
     [GeneratedRegex(@"^S-1-(5-21|12-1)-\d+(-\d+)*$")]
@@ -287,14 +392,17 @@ public sealed partial class Tools(ILogger<Tools> log, EngineHost engine)
     }
 
     /// <summary>A program from System32 with fixed arguments; its exit code (-1 = did not finish in time).</summary>
-    private static (int code, string output) RunExe(string exe, string args, int seconds)
+    private static (int code, string output) RunExe(string exe, string args, int seconds, bool unicode = false, string? input = null)
     {
         var psi = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, exe), args)
         {
             UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true,
-            WorkingDirectory = Environment.SystemDirectory,
+            RedirectStandardInput = input is not null, WorkingDirectory = Environment.SystemDirectory,
         };
+        // sfc writes UTF-16 when its output is redirected
+        if (unicode) { psi.StandardOutputEncoding = System.Text.Encoding.Unicode; psi.StandardErrorEncoding = System.Text.Encoding.Unicode; }
         using var p = Process.Start(psi)!;
+        if (input is not null) { try { p.StandardInput.Write(input); p.StandardInput.Close(); } catch (IOException) { } }
         var outTask = p.StandardOutput.ReadToEndAsync();
         var errTask = p.StandardError.ReadToEndAsync();
         if (!p.WaitForExit(seconds * 1000))
@@ -302,7 +410,7 @@ public sealed partial class Tools(ILogger<Tools> log, EngineHost engine)
             try { p.Kill(true); } catch (InvalidOperationException) { }
             return (-1, "");
         }
-        return (p.ExitCode, outTask.Result + errTask.Result);
+        return (p.ExitCode, (outTask.Result + errTask.Result).Replace("\0", ""));
     }
 
     private static string Size(long b) =>
