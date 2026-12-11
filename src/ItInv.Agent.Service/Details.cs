@@ -9,7 +9,8 @@ namespace ItInv.Agent.Service;
 /// the PIN IT chose in the inventory. The record the agent keeps (app-info.json, signed with this PC's key) holds the
 /// details and the PIN rule; the app's "info" never carries either, and "details" returns them only for the right PIN:
 ///  - off:   anyone at the PC;
-///  - time:  this PC's clock (HH:MM) read backwards, 22:18 -> 8122 (this minute or the one before);
+///  - time:  this PC's clock read backwards, 24-hour or 12-hour as it shows it: 22:18 -> 8122, 10:18 PM -> 810
+///           (this minute or the one before);
 ///  - fixed: a PIN IT chose, checked against its PBKDF2-SHA256 hash.
 /// Five wrong PINs in a row lock it for 5 minutes for everyone on the PC.
 ///
@@ -206,19 +207,22 @@ public sealed class Details(ILogger<Details> log, EngineHost engine)
     private static bool Check(string mode, JsonNode? rule, string pin)
     {
         pin = (pin ?? "").Trim();
-        if (pin.Length is < 4 or > 8 || !pin.All(char.IsAsciiDigit)) return false;
+        if (pin.Length is < 3 or > 8 || !pin.All(char.IsAsciiDigit)) return false;
         var given = Encoding.ASCII.GetBytes(pin);
         if (mode == "time")
         {
+            // the clock as the PC may show it - 24-hour (20:45 -> 5402) or 12-hour (8:45 PM -> 548, or 08:45 -> 5480) -
             // this minute or the one before (the person may read the clock just as it turns)
             var now = DateTime.Now;
             bool ok = false;
             foreach (var t in new[] { now, now.AddMinutes(-1) })
-            {
-                var s = t.ToString("HHmm", System.Globalization.CultureInfo.InvariantCulture).ToCharArray();
-                Array.Reverse(s);
-                ok |= CryptographicOperations.FixedTimeEquals(given, Encoding.ASCII.GetBytes(new string(s)));
-            }
+                foreach (var f in new[] { "HHmm", "hhmm", "hmm" })
+                {
+                    var s = t.ToString(f, System.Globalization.CultureInfo.InvariantCulture).ToCharArray();
+                    Array.Reverse(s);
+                    var want = Encoding.ASCII.GetBytes(new string(s));
+                    ok |= want.Length == given.Length && CryptographicOperations.FixedTimeEquals(given, want);
+                }
             return ok;
         }
         // fixed: PBKDF2-SHA256 of the PIN, as the inventory stored it
