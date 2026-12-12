@@ -489,9 +489,9 @@ public sealed partial class MainWindow : Window
             "This takes a few minutes. Restart the PC afterwards, then check for updates again."),
         ("gpupdate", "Apply company settings now", "Fetches and applies this PC's Group Policy settings now (PCs in a company domain).", null),
         ("audio", "Restart sound", "Restarts Windows' audio services, for when there is no sound.", null),
-        ("sfc", "Repair Windows files", "Checks Windows' own system files and repairs damaged ones (sfc /scannow), for when Windows behaves oddly or crashes.",
+        ("sfc", "Repair Windows files", "Checks Windows' own system files and repairs damaged ones (sfc /\u2060scannow), for when Windows behaves oddly or crashes.",
             "This takes 10 to 30 minutes. You can keep working meanwhile; the result shows here."),
-        ("chkdsk", "Check the disk for errors", "Checks the Windows drive for file system errors and bad sectors (chkdsk /f /r) at the next restart, and shows the result here afterwards.",
+        ("chkdsk", "Check the disk for errors", "Checks the Windows drive for file system errors and bad sectors (chkdsk C: /\u2060x /\u2060f /\u2060r) at the next restart, and shows the result here afterwards.",
             "The check runs at the next restart, before Windows starts, and can take an hour or more on a large disk. Do not switch the PC off while it runs."),
     ];
 
