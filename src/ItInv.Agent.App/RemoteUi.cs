@@ -17,7 +17,8 @@ namespace ItInv.Agent.App;
 ///  - while connected: a small bar at the top of the screen, "Name from IT is controlling this PC", with Stop (always,
 ///    in every mode), and a chat tab at the right edge (a small arrow) that opens by itself when IT writes
 /// Everything comes from the service (pipe: rc-events, rc-answer, rc-stop, rc-chat), only for this person's session.
-/// The windows are built in code (no XAML), always on top and kept out of Alt+Tab.
+/// The windows are built in code (no XAML), always on top and kept out of Alt+Tab. The person can drag each one
+/// anywhere (any empty part of it), and make the bar smaller; Stop always stays on it.
 /// </summary>
 public sealed class RemoteUi
 {
@@ -26,13 +27,13 @@ public sealed class RemoteUi
     private Window? _ask, _bar, _chat;
     private string _sid = "", _tech = "IT", _phase = "";
     private int _v = -1, _lastChat, _askLeft;
-    private bool _chatOpen, _answered, _quitting;
+    private bool _chatOpen, _answered, _quitting, _barSmall;
     private double _scale = 1;
     private DispatcherTimer? _tick;
 
     // the parts that change
     private TextBlock? _askCount, _barText, _tabBadge, _chatNote;
-    private Button? _allow, _deny, _stop, _send;
+    private Button? _allow, _deny, _stop, _send, _chatBtn, _shrink;
     private StackPanel? _messages;
     private ScrollViewer? _scroll;
     private TextBox? _input;
@@ -130,6 +131,48 @@ public sealed class RemoteUi
         return w;
     }
 
+    /// <summary>
+    /// Lets the person move a window by dragging any empty part of it (these windows have no title bar). The move starts
+    /// only once the pointer has travelled a few pixels, so a plain click (the chat tab) still works as a click.
+    /// </summary>
+    private static void Draggable(Window w, UIElement surface)
+    {
+        Windows.Foundation.Point? down = null;
+        surface.PointerPressed += (_, e) =>
+        {
+            var pt = e.GetCurrentPoint(surface);
+            down = pt.Properties.IsLeftButtonPressed ? pt.Position : null;
+        };
+        surface.PointerReleased += (_, _) => down = null;
+        surface.PointerMoved += (_, e) =>
+        {
+            if (down is not { } d) return;
+            var pt = e.GetCurrentPoint(surface);
+            if (!pt.Properties.IsLeftButtonPressed) { down = null; return; }
+            if (Math.Abs(pt.Position.X - d.X) < 4 && Math.Abs(pt.Position.Y - d.Y) < 4) return;
+            down = null;
+            try
+            {
+                ReleaseCapture();
+                SendMessageW(WinRT.Interop.WindowNative.GetWindowHandle(w), 0x00A1, 2, 0);   // WM_NCLBUTTONDOWN, HTCAPTION: Windows moves it
+            }
+            catch (Exception) { }
+        };
+    }
+
+    /// <summary>Resize a window keeping its right edge (chat) or its centre (bar), and its top, inside its own screen.</summary>
+    private void Resize(Window w, int width, int height, bool keepRight)
+    {
+        var ap = w.AppWindow;
+        var wa = DisplayArea.GetFromWindowId(ap.Id, DisplayAreaFallback.Primary).WorkArea;
+        int pw = (int)(width * _scale), ph = (int)(height * _scale);
+        int x = keepRight ? ap.Position.X + ap.Size.Width - pw : ap.Position.X + (ap.Size.Width - pw) / 2;
+        int y = keepRight ? ap.Position.Y + (ap.Size.Height - ph) / 2 : ap.Position.Y;
+        x = Math.Clamp(x, wa.X, Math.Max(wa.X, wa.X + wa.Width - pw));
+        y = Math.Clamp(y, wa.Y, Math.Max(wa.Y, wa.Y + wa.Height - ph));
+        ap.MoveAndResize(new Windows.Graphics.RectInt32(x, y, pw, ph));
+    }
+
     private static Brush B(string key, Windows.UI.Color fallback) =>
         Application.Current.Resources.TryGetValue(key, out var v) && v is Brush b ? b : new SolidColorBrush(fallback);
 
@@ -183,7 +226,9 @@ public sealed class RemoteUi
             foot.Children.Add(buttons);
             var stack = new StackPanel();
             stack.Children.Add(title); stack.Children.Add(who); stack.Children.Add(what); stack.Children.Add(foot);
-            _ask = MakeWindow(Surface(stack, 22), "Remote support");
+            var askSurface = Surface(stack, 22);
+            _ask = MakeWindow(askSurface, "Remote support");
+            Draggable(_ask, askSurface);
             _ask.AppWindow.Closing += (win, e) => { if (_quitting) return; e.Cancel = true; _ = Answer(false); };   // closing it = Don't allow
             Place(_ask, 470, 236, "center");
             _ask.Activate();
@@ -223,6 +268,13 @@ public sealed class RemoteUi
         _barText = new TextBlock { VerticalAlignment = VerticalAlignment.Center, TextWrapping = TextWrapping.Wrap, MaxLines = 2, TextTrimming = TextTrimming.CharacterEllipsis };
         var chatBtn = new Button { Content = "Chat", Margin = new Thickness(8, 0, 0, 0), Padding = new Thickness(10, 3, 10, 3) };
         chatBtn.Click += (_, _) => OpenChat(!_chatOpen);
+        _chatBtn = chatBtn;
+        // smaller: only the red dot and Stop stay (Stop can never be hidden)
+        _shrink = new Button { Content = new FontIcon { Glyph = "\uE921", FontSize = 12 }, Margin = new Thickness(6, 0, 0, 0), Padding = new Thickness(8, 6, 8, 6) };
+        ToolTipService.SetToolTip(_shrink, "Make smaller");
+        _shrink.Click += (_, _) => ShrinkBar(!_barSmall);
+        var grip = new FontIcon { Glyph = "\uE76F", FontSize = 14, Opacity = 0.5, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(2, 0, 4, 0) };   // gripper: drag to move
+        ToolTipService.SetToolTip(grip, "Drag to move");
         var stop = new Button { Content = "Stop", Margin = new Thickness(6, 0, 0, 0), Padding = new Thickness(12, 3, 12, 3) };
         stop.Click += async (_, _) =>
         {
@@ -232,14 +284,18 @@ public sealed class RemoteUi
         _stop = stop;
         var g = new Grid { VerticalAlignment = VerticalAlignment.Center };
         g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        Grid.SetColumn(_barText, 1); Grid.SetColumn(chatBtn, 2); Grid.SetColumn(stop, 3);
-        g.Children.Add(dot); g.Children.Add(_barText); g.Children.Add(chatBtn); g.Children.Add(stop);
-        _bar = MakeWindow(Surface(g, 6), "Remote support");
+        g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        Grid.SetColumn(dot, 1); Grid.SetColumn(_barText, 2); Grid.SetColumn(chatBtn, 3); Grid.SetColumn(stop, 4); Grid.SetColumn(_shrink, 5);
+        g.Children.Add(grip); g.Children.Add(dot); g.Children.Add(_barText); g.Children.Add(chatBtn); g.Children.Add(stop); g.Children.Add(_shrink);
+        var barSurface = Surface(g, 6);
+        _bar = MakeWindow(barSurface, "Remote support");
+        Draggable(_bar, barSurface);
         _bar.AppWindow.Closing += (_, e) => { if (!_quitting) e.Cancel = true; };      // Stop is the way to end it
-        Place(_bar, _tech.Length > 24 ? 620 : 520, _tech.Length > 24 ? 64 : 46, "top");
+        Place(_bar, BarWidth, BarHeight, "top");
         _bar.Activate();
         // other "always on top" windows (a full-screen video, another app's toolbar) can cover it: put it back on top
         if (_top is null)
@@ -251,6 +307,21 @@ public sealed class RemoteUi
     }
 
     private DispatcherTimer? _top;
+
+    private int BarWidth => _tech.Length > 24 ? 660 : 560;
+    private int BarHeight => _tech.Length > 24 ? 64 : 46;
+
+    /// <summary>The bar made small (grip, red dot, Stop, and the button to show it in full again) or in full.</summary>
+    private void ShrinkBar(bool small)
+    {
+        if (_bar is null || _barText is null || _chatBtn is null || _shrink is null) return;
+        _barSmall = small;
+        _barText.Visibility = small ? Visibility.Collapsed : Visibility.Visible;
+        _chatBtn.Visibility = small ? Visibility.Collapsed : Visibility.Visible;
+        _shrink.Content = new FontIcon { Glyph = small ? "\uE740" : "\uE921", FontSize = 12 };
+        ToolTipService.SetToolTip(_shrink, small ? "Show in full" : "Make smaller");
+        Resize(_bar, small ? 190 : BarWidth, small ? 46 : BarHeight, keepRight: false);
+    }
 
     /// <summary>
     /// Bring a window in front of whatever the person is using and give it the focus. Windows refuses that to an app
@@ -339,7 +410,9 @@ public sealed class RemoteUi
         var root = new Grid();
         root.Children.Add(_tabPart);
         root.Children.Add(_panelPart);
-        _chat = MakeWindow(Surface(root, 6), "Chat with IT");
+        var chatSurface = Surface(root, 6);
+        _chat = MakeWindow(chatSurface, "Chat with IT");
+        Draggable(_chat, chatSurface);
         _chat.AppWindow.Closing += (_, e) => { if (_quitting) return; e.Cancel = true; OpenChat(false); };
         Place(_chat, 40, 120, "right");
         _chat.Activate();
@@ -353,8 +426,9 @@ public sealed class RemoteUi
         _chatOpen = open;
         _tabPart.Visibility = open ? Visibility.Collapsed : Visibility.Visible;
         _panelPart.Visibility = open ? Visibility.Visible : Visibility.Collapsed;
-        if (open) { Place(_chat, 340, 460, "right"); if (_tabBadge is not null) _tabBadge.Text = ""; ScrollDown(); }
-        else Place(_chat, 40, 120, "right");
+        // grows to the left from where it is (the right edge at first; wherever the person dragged it after)
+        if (open) { Resize(_chat, 340, 460, keepRight: true); if (_tabBadge is not null) _tabBadge.Text = ""; ScrollDown(); }
+        else Resize(_chat, 40, 120, keepRight: true);
     }
 
     private void AddMessages(JsonArray chat)
@@ -427,6 +501,12 @@ public sealed class RemoteUi
 
     [System.Runtime.InteropServices.DllImport("user32.dll")]
     private static extern uint GetDpiForWindow(IntPtr hwnd);
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern bool ReleaseCapture();
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern nint SendMessageW(nint hwnd, uint msg, nint wparam, nint lparam);
 
     [System.Runtime.InteropServices.DllImport("user32.dll")]
     private static extern nint GetForegroundWindow();
