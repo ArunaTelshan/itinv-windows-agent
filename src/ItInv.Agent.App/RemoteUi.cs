@@ -28,7 +28,6 @@ public sealed class RemoteUi
     private string _sid = "", _tech = "IT", _phase = "";
     private int _v = -1, _lastChat, _askLeft;
     private bool _chatOpen, _answered, _quitting, _barSmall;
-    private double _scale = 1;
     private DispatcherTimer? _tick;
 
     // the parts that change
@@ -126,8 +125,6 @@ public sealed class RemoteUi
         }
         ap.IsShownInSwitchers = false;
         try { ap.SetIcon(System.IO.Path.Combine(AppContext.BaseDirectory, "Assets", "app.ico")); } catch (Exception) { }
-        double s = GetDpiForWindow(WinRT.Interop.WindowNative.GetWindowHandle(w)) / 96.0;
-        _scale = s > 0 ? s : 1;
         return w;
     }
 
@@ -164,8 +161,9 @@ public sealed class RemoteUi
     private void Resize(Window w, int width, int height, bool keepRight)
     {
         var ap = w.AppWindow;
-        var wa = DisplayArea.GetFromWindowId(ap.Id, DisplayAreaFallback.Primary).WorkArea;
-        int pw = (int)(width * _scale), ph = (int)(height * _scale);
+        var wa = DisplayArea.GetFromWindowId(ap.Id, DisplayAreaFallback.Nearest).WorkArea;
+        double sc = ScaleOf(w);   // the scaling of the screen it is on now (the person may have dragged it to another)
+        int pw = (int)(width * sc), ph = (int)(height * sc);
         int x = keepRight ? ap.Position.X + ap.Size.Width - pw : ap.Position.X + (ap.Size.Width - pw) / 2;
         int y = keepRight ? ap.Position.Y + (ap.Size.Height - ph) / 2 : ap.Position.Y;
         x = Math.Clamp(x, wa.X, Math.Max(wa.X, wa.X + wa.Width - pw));
@@ -183,10 +181,21 @@ public sealed class RemoteUi
         return g;
     }
 
+    /// <summary>The display scaling of the screen the window is on now (150% = 1.5).</summary>
+    private static double ScaleOf(Window w)
+    {
+        double s = GetDpiForWindow(WinRT.Interop.WindowNative.GetWindowHandle(w)) / 96.0;
+        return s > 0 ? s : 1;
+    }
+
     private void Place(Window w, int width, int height, string where)
     {
         var wa = DisplayArea.Primary.WorkArea;   // always the main screen, where people look
-        int pw = (int)(width * _scale), ph = (int)(height * _scale);
+        // onto the main screen first: Windows then rescales the window for that screen, and the size below uses the
+        // main screen's scaling (sized for another screen, a window at the edge ended up half on the next screen)
+        w.AppWindow.Move(new Windows.Graphics.PointInt32(wa.X + wa.Width / 3, wa.Y + wa.Height / 3));
+        double sc = ScaleOf(w);
+        int pw = (int)(width * sc), ph = (int)(height * sc);
         int x = where switch
         {
             "right" => wa.X + wa.Width - pw,
@@ -194,9 +203,11 @@ public sealed class RemoteUi
         };
         int y = where switch
         {
-            "top" => wa.Y + (int)(6 * _scale),
+            "top" => wa.Y + (int)(6 * sc),
             _ => wa.Y + (wa.Height - ph) / 2,
         };
+        x = Math.Clamp(x, wa.X, Math.Max(wa.X, wa.X + wa.Width - pw));
+        y = Math.Clamp(y, wa.Y, Math.Max(wa.Y, wa.Y + wa.Height - ph));
         w.AppWindow.MoveAndResize(new Windows.Graphics.RectInt32(x, y, pw, ph));
     }
 
