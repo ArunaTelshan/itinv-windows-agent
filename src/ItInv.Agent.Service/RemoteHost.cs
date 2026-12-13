@@ -162,6 +162,25 @@ public sealed class RemoteHost(ILogger<RemoteHost> log, EngineHost engine) : Bac
         lock (_lock) { if (live.Phase != "ended") { live.Phase = "on"; Bump(); } }
     }
 
+    /// <summary>
+    /// The installer closes the app (its files are replaced), so after an upgrade the signed-in person would lose the
+    /// tray icon until they sign in again: start it for them, once per new version, the way sign-in does ("--tray"
+    /// honours the inventory's setting, and a second copy just ends).
+    /// </summary>
+    private void TrayAfterUpgrade()
+    {
+        try
+        {
+            string ver = typeof(RemoteHost).Assembly.GetName().Version?.ToString(3) ?? "";
+            using var k = Microsoft.Win32.Registry.LocalMachine.CreateSubKey(@"SOFTWARE\IT Inventory Agent");
+            if (k is null || (k.GetValue("TrayStartedFor") as string) == ver) return;
+            k.SetValue("TrayStartedFor", ver);
+            if (SessionLauncher.ConsoleSession() is not uint s || SessionLauncher.SignedIn(s) is null) return;
+            SessionLauncher.StartAsUser(AppExe, "--tray", s);
+        }
+        catch (Exception e) { log.LogDebug("tray after upgrade: {Error}", e.Message); }
+    }
+
     /// <summary>The app in the person's session: the question (Ask mode), then the bar with Stop and the chat.</summary>
     private void ShowApp(Live live)
     {
@@ -274,6 +293,8 @@ public sealed class RemoteHost(ILogger<RemoteHost> log, EngineHost engine) : Bac
     {
         try
         {
+            await Task.Delay(5000, stop);
+            TrayAfterUpgrade();
             while (!stop.IsCancellationRequested)
             {
                 await Task.Delay(2000, stop);

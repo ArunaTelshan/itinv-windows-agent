@@ -23,6 +23,9 @@
     <Property Id="SERVERURL" Secure="yes" />
     <Property Id="ENROLLTOKEN" Secure="yes" Hidden="yes" />
     <Property Id="KEEPAGENT" Secure="yes" />
+    <!-- no "applications holding files in use" box: the running app is closed by CloseApplication below, and the
+         service starts it again for the signed-in person after an upgrade -->
+    <Property Id="MSIRESTARTMANAGERCONTROL" Value="Disable" />
     <Property Id="ARPURLINFOABOUT" Value="https://github.com/ArunaTelshan/itinv-windows-agent" />
     <Property Id="ARPNOMODIFY" Value="1" />
     <Icon Id="app.ico" SourceFile="$(var.AppDir)\Assets\app.ico" />
