@@ -140,6 +140,21 @@
                         </StackPanel>
                         <TextBlock x:Name="VersionText" TextWrapping="Wrap" IsTextSelectionEnabled="True" Margin="0,16,0,0" FontSize="12"
                                    Foreground="{ThemeResource TextFillColorTertiaryBrush}" />
+                        <Grid ColumnSpacing="10" Margin="0,8,0,0">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto" />
+                                <ColumnDefinition Width="Auto" />
+                                <ColumnDefinition Width="*" />
+                            </Grid.ColumnDefinitions>
+                            <Button x:Name="UpdateBtn" Click="Update_Click" VerticalAlignment="Top">
+                                <StackPanel Orientation="Horizontal" Spacing="8">
+                                    <FontIcon Glyph="&#xE895;" FontSize="14" />
+                                    <TextBlock Text="Check for updates" />
+                                </StackPanel>
+                            </Button>
+                            <ProgressRing x:Name="UpdateRing" Grid.Column="1" IsActive="False" Width="20" Height="20" VerticalAlignment="Top" Margin="0,6,0,0" />
+                            <TextBlock x:Name="UpdateText" Grid.Column="2" VerticalAlignment="Center" TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                        </Grid>
                     </StackPanel>
 
                     <!-- Connect this PC (no agent yet) -->

@@ -246,8 +246,42 @@ public sealed partial class EngineHost(ILogger<EngineHost> log) : BackgroundServ
         return (true, "Sync started: the policies are checked with the server now.");
     }
 
+    /// <summary>
+    /// "Check for updates" from the app: a check-in that installs a newer pinned version at once (the agent sees
+    /// update-now.flag, which only SYSTEM and administrators can write in its folder) and leaves the outcome in
+    /// update-check.json, which <see cref="Status"/> passes on. A newer agent is taken at every check-in anyway.
+    /// </summary>
+    public (bool ok, string message) CheckForUpdates()
+    {
+        var agent = Agent;
+        if (agent is null) return (false, State == "installing" ? "The agent is still being installed." : "The agent is not installed yet.");
+        try { File.WriteAllText(Path.Combine(agent.Dir, "update-now.flag"), DateTime.Now.ToString("s")); }
+        catch (Exception e) { log.LogWarning("update check: {Error}", e.Message); return (false, "The check could not be started."); }
+        var (ok, message) = Sync(force: true);
+        return ok ? (true, "Checking for updates…") : (false, message);
+    }
+
+    /// <summary>The last "Check for updates" outcome, written by the agent (small; only the known fields).</summary>
+    private JsonObject? UpdateCheck()
+    {
+        try
+        {
+            var dir = Agent?.Dir;
+            if (dir is null) return null;
+            var f = Path.Combine(dir, "update-check.json");
+            if (!File.Exists(f) || new FileInfo(f).Length > 4096) return null;
+            if (JsonNode.Parse(File.ReadAllText(f)) is not JsonObject j) return null;
+            var o = new JsonObject();
+            foreach (var k in new[] { "at", "agent", "service", "target", "state", "note" })
+                o[k] = j[k] is JsonValue v && v.TryGetValue(out string? s) ? (s.Length > 300 ? s[..300] : s) : "";
+            return o;
+        }
+        catch (Exception) { return null; }
+    }
+
     public JsonObject Status() => new()
     {
+        ["updateCheck"] = UpdateCheck(),
         ["state"] = State,
         ["agentDir"] = Agent?.Dir,
         ["agentVersion"] = Agent?.Version,

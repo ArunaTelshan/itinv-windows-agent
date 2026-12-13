@@ -18,7 +18,7 @@ public static class Ipc
     /// <summary>Longest answer the app reads (the device info is the largest, a few KB).</summary>
     public const int MaxReply = 256 * 1024;
     public static readonly string[] Commands = ["hello", "whoami", "status", "sync", "info", "setup", "tool", "details", "pause",
-        "rc", "rc-events", "rc-answer", "rc-stop", "rc-chat"];
+        "update", "rc", "rc-events", "rc-answer", "rc-stop", "rc-chat"];
 
     /// <summary>One line (one request or one answer per connection); null when it is longer than max or closed early.</summary>
     public static async Task<string?> ReadLineAsync(PipeStream s, CancellationToken ct, int max = MaxLine)

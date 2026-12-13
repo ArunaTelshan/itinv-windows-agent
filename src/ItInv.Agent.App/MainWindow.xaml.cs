@@ -671,6 +671,77 @@ public sealed partial class MainWindow : Window
         return "IT Inventory Agent: app " + app + (svc != "" ? ", service " + svc : "") + (agent != "" ? ", agent " + agent : "");
     }
 
+    private bool _updating;
+
+    /// <summary>
+    /// Check for updates: the service runs a check-in that installs a newer version IT has approved for this PC at
+    /// once (the agent updates itself at every check-in anyway), then this shows what happened, in plain words.
+    /// </summary>
+    private async void Update_Click(object sender, RoutedEventArgs e)
+    {
+        if (_updating) return;
+        _updating = true;
+        UpdateBtn.IsEnabled = false;
+        UpdateRing.IsActive = true;
+        UpdateText.Text = "Checking for updates…";
+        var started = DateTime.Now.AddSeconds(-2);
+        string agentBefore = J.S(_status, "agentVersion");
+        try
+        {
+            var r = await ServiceClient.Call("update");
+            if (!r.Ok) { UpdateText.Text = r.Message; return; }
+            var until = DateTime.Now.AddMinutes(3);
+            JsonObject? check = null;
+            bool syncEnded = false;
+            while (DateTime.Now < until)
+            {
+                await Task.Delay(3000);
+                var s = await ServiceClient.Call("status");
+                if (!s.Ok)
+                {
+                    // the service restarts while a new version installs
+                    UpdateText.Text = "Installing the update. This window closes and the app comes back by itself in a minute or two.";
+                    continue;
+                }
+                _status = s.Data;
+                check = _status?["updateCheck"] as JsonObject;
+                var at = J.T(check, "at");
+                if (at is not null && at.Value >= started) break;
+                syncEnded = J.S(_status, "lastSyncResult") != "running";
+                if (syncEnded) break;
+            }
+            UpdateText.Text = UpdateMessage(check, started, agentBefore, syncEnded);
+        }
+        finally
+        {
+            _updating = false;
+            UpdateBtn.IsEnabled = true;
+            UpdateRing.IsActive = false;
+            VersionText.Text = Versions();
+        }
+    }
+
+    private string UpdateMessage(JsonObject? check, DateTime started, string agentBefore, bool syncEnded)
+    {
+        var at = J.T(check, "at");
+        if (check is null || at is null || at.Value < started)
+        {
+            string r = J.S(_status, "lastSyncResult");
+            return syncEnded && r != "ok"
+                ? "IT could not be reached just now (" + r + "). Try again later; the PC also checks by itself."
+                : "Still checking: the PC is sending its full report to IT first. Updates are installed right after it, by themselves.";
+        }
+        string agent = J.S(check, "agent"), target = J.S(check, "target"), note = J.S(check, "note");
+        string agentNews = agentBefore != "" && agent != "" && agent != agentBefore ? " The agent was updated to " + agent + "." : "";
+        return J.S(check, "state") switch
+        {
+            "installing" => "Installing version " + target + "." + agentNews + " This window closes and the app comes back by itself in a minute or two.",
+            "failed" => "Version " + target + " could not be installed: " + note + " It is tried again later; tell IT if this stays.",
+            "waiting" => "Version " + target + " will be installed shortly." + agentNews,
+            _ => agentNews != "" ? "Up to date." + agentNews : "Up to date: this PC has the latest versions IT has approved.",
+        };
+    }
+
     /// <summary>An http(s) address only: never a file, a program or another protocol handler.</summary>
     private static Uri? Web(string s) =>
         Uri.TryCreate(s, UriKind.Absolute, out var u) && (u.Scheme == Uri.UriSchemeHttps || u.Scheme == Uri.UriSchemeHttp) && u.UserInfo == "" ? u : null;

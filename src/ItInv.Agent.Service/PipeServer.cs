@@ -198,6 +198,10 @@ public sealed class PipeServer(ILogger<PipeServer> log, EngineHost engine, Tools
                 if (!Allow(who, "sync", TimeSpan.FromSeconds(10))) return Fail("Please wait a few seconds before trying again.");
                 var (ok, message) = engine.Sync();
                 return new JsonObject { ["ok"] = ok, ["message"] = message };
+            case "update":
+                if (!Allow(who, "update", TimeSpan.FromSeconds(30))) return Fail("Please wait a moment before checking again.");
+                var (uok, umessage) = engine.CheckForUpdates();
+                return new JsonObject { ["ok"] = uok, ["message"] = umessage };
             case "info":
                 return details.ForApp(engine.AppInfo());
             case "details":
