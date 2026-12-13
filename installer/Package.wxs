@@ -23,9 +23,6 @@
     <Property Id="SERVERURL" Secure="yes" />
     <Property Id="ENROLLTOKEN" Secure="yes" Hidden="yes" />
     <Property Id="KEEPAGENT" Secure="yes" />
-    <!-- no "applications holding files in use" box: the running app is closed by CloseApplication below, and the
-         service starts it again for the signed-in person after an upgrade -->
-    <Property Id="MSIRESTARTMANAGERCONTROL" Value="Disable" />
     <Property Id="ARPURLINFOABOUT" Value="https://github.com/ArunaTelshan/itinv-windows-agent" />
     <Property Id="ARPNOMODIFY" Value="1" />
     <Icon Id="app.ico" SourceFile="$(var.AppDir)\Assets\app.ico" />
@@ -79,7 +76,15 @@
       <RegistryValue Root="HKLM" Key="SOFTWARE\IT Inventory Agent" Name="StartMenuShortcut" Value="1" Type="integer" KeyPath="yes" />
     </Component>
 
-    <!-- the app runs in each signed-in person's session: close it before its files are replaced or removed -->
+    <!-- the app runs in each signed-in person's session: close it before its files are replaced or removed.
+         First the installing person's own copy, before Windows looks for files in use (InstallValidate), so an
+         upgrade started by hand does not stop to ask; the service starts the tray icon again afterwards. Copies in
+         other sessions are closed by CloseApplication below (and a silent install never asks). -->
+    <Property Id="WixQuietExecCmdLine" Value="&quot;[System64Folder]taskkill.exe&quot; /f /im ItInv.Agent.App.exe" />
+    <CustomAction Id="CloseOwnApp" BinaryRef="Wix4UtilCA_$(sys.BUILDARCHSHORT)" DllEntry="WixQuietExec" Execute="immediate" Return="ignore" />
+    <InstallExecuteSequence>
+      <Custom Action="CloseOwnApp" Before="InstallValidate" />
+    </InstallExecuteSequence>
     <util:CloseApplication Id="CloseApp" Target="ItInv.Agent.App.exe" CloseMessage="no" ElevatedCloseMessage="no"
                            TerminateProcess="0" Timeout="3" RebootPrompt="no" />
 
