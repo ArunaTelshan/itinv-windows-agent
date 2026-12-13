@@ -189,6 +189,7 @@ public sealed class PipeServer(ILogger<PipeServer> log, EngineHost engine, Tools
             case "status":
                 var st = engine.Status();
                 st["ok"] = true;
+                st["serviceVersion"] = typeof(PipeServer).Assembly.GetName().Version?.ToString(3);
                 st["tools"] = tools.State();
                 return st;
             case "sync":

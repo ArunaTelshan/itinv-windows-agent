@@ -655,11 +655,20 @@ public sealed partial class MainWindow : Window
             p.Children.Add(link);
             HelpList.Children.Add(Card(p));
         }
+        VersionText.Text = Versions();
         HelpIntro.Text = _info is null
             ? "Your IT team's contact details show here after the next sync with IT."
             : HelpList.Children.Count == 0
             ? "Your IT team has not added its contact details here yet."
             : "Contact " + (org == "" ? "your IT team" : org + " IT") + ":";
+    }
+
+    /// <summary>"IT Inventory Agent: app 0.4.0, service 0.4.0, agent 1.65.0" - for IT when something needs looking into.</summary>
+    private string Versions()
+    {
+        string app = typeof(MainWindow).Assembly.GetName().Version?.ToString(3) ?? "?";
+        string svc = J.S(_status, "serviceVersion"), agent = J.S(_status, "agentVersion");
+        return "IT Inventory Agent: app " + app + (svc != "" ? ", service " + svc : "") + (agent != "" ? ", agent " + agent : "");
     }
 
     /// <summary>An http(s) address only: never a file, a program or another protocol handler.</summary>
@@ -680,6 +689,7 @@ public sealed partial class MainWindow : Window
         if (J.S(dev, "tag") != "") sb.AppendLine("Asset tag: " + J.S(dev, "tag"));
         if (J.S(dev, "serial") != "") sb.AppendLine("Serial number: " + J.S(dev, "serial"));
         sb.AppendLine("Signed in as: " + Environment.UserName);
+        sb.AppendLine(Versions());
         var dp = new DataPackage();
         dp.SetText(sb.ToString());
         Clipboard.SetContent(dp);

@@ -138,6 +138,8 @@
                             </Button>
                             <TextBlock x:Name="CopyText" TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
                         </StackPanel>
+                        <TextBlock x:Name="VersionText" TextWrapping="Wrap" IsTextSelectionEnabled="True" Margin="0,16,0,0" FontSize="12"
+                                   Foreground="{ThemeResource TextFillColorTertiaryBrush}" />
                     </StackPanel>
 
                     <!-- Connect this PC (no agent yet) -->
