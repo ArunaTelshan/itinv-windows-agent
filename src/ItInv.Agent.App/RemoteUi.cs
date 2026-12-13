@@ -188,6 +188,7 @@ public sealed class RemoteUi
             Place(_ask, 470, 236, "center");
             _ask.Activate();
             Log.Info("remote: showing the question from " + _tech);
+            ToFront(_ask);   // in front of the window the person is using, with the focus on the question
             // kept above everything else until answered, so it is not lost behind another window
             if (_top is null)
             {
@@ -250,6 +251,31 @@ public sealed class RemoteUi
     }
 
     private DispatcherTimer? _top;
+
+    /// <summary>
+    /// Bring a window in front of whatever the person is using and give it the focus. Windows refuses that to an app
+    /// that was not started by the person; joining the input of the window in front for a moment is the documented
+    /// way around it for a window the person has to answer.
+    /// </summary>
+    private static void ToFront(Window? w)
+    {
+        if (w is null) return;
+        try
+        {
+            nint h = WinRT.Interop.WindowNative.GetWindowHandle(w);
+            nint fg = GetForegroundWindow();
+            uint me = GetCurrentThreadId(), them = fg != 0 ? GetWindowThreadProcessId(fg, out _) : 0;
+            bool joined = them != 0 && them != me && AttachThreadInput(me, them, true);
+            try
+            {
+                SetWindowPos(h, new IntPtr(-1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0040);   // HWND_TOPMOST; NOSIZE | NOMOVE | SHOWWINDOW
+                BringWindowToTop(h);
+                SetForegroundWindow(h);
+            }
+            finally { if (joined) AttachThreadInput(me, them, false); }
+        }
+        catch (Exception) { }
+    }
 
     private static void KeepOnTop(Window? w)
     {
@@ -401,6 +427,24 @@ public sealed class RemoteUi
 
     [System.Runtime.InteropServices.DllImport("user32.dll")]
     private static extern uint GetDpiForWindow(IntPtr hwnd);
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern nint GetForegroundWindow();
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern uint GetWindowThreadProcessId(nint hwnd, out uint pid);
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll")]
+    private static extern uint GetCurrentThreadId();
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern bool AttachThreadInput(uint attach, uint to, bool on);
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern bool BringWindowToTop(nint hwnd);
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern bool SetForegroundWindow(nint hwnd);
 
     [System.Runtime.InteropServices.DllImport("user32.dll")]
     private static extern bool SetWindowPos(IntPtr hwnd, IntPtr after, int x, int y, int cx, int cy, uint flags);
