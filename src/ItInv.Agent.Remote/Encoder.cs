@@ -23,6 +23,8 @@ internal sealed class Encoder
 {
     public const int TileSize = 64;
     public const int Slots = 2048;
+    /// <summary>New pixels per update at most (before deflate): a big change goes out as several updates, top first.</summary>
+    private const int MaxPixels = 1536 * 1024;
 
     public int Width { get; private set; }
     public int Height { get; private set; }
@@ -149,6 +151,7 @@ internal sealed class Encoder
             for (int i = 0; i < _dirty.Length; i++)
             {
                 if (!_dirty[i]) continue;
+                if (pixLen > MaxPixels) { _anyDirty = true; break; }   // the rest in the next update
                 _dirty[i] = false;
                 int tx = i % _tw, ty = i / _tw, x = tx * TileSize, y = ty * TileSize, w = Math.Min(TileSize, Width - x), h = Math.Min(TileSize, Height - y);
                 if (SameTile(x, y, w, h)) continue;            // flicker, or already right after a copy
