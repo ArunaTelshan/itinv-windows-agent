@@ -42,6 +42,7 @@ public sealed class RemoteUi
     {
         _instance = new Mutex(true, InstanceName, out bool first);
         if (!first) { Quit(); return; }
+        Log.Info("remote: started");
         VisualFx.RestoreLeftover();   // an earlier session that ended without putting the wallpaper / animations back
         _ = Loop();
     }
@@ -186,6 +187,14 @@ public sealed class RemoteUi
             _ask.AppWindow.Closing += (win, e) => { if (_quitting) return; e.Cancel = true; _ = Answer(false); };   // closing it = Don't allow
             Place(_ask, 470, 236, "center");
             _ask.Activate();
+            Log.Info("remote: showing the question from " + _tech);
+            // kept above everything else until answered, so it is not lost behind another window
+            if (_top is null)
+            {
+                _top = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2) };
+                _top.Tick += (_, _) => { KeepOnTop(_ask); KeepOnTop(_bar); KeepOnTop(_chat); };
+                _top.Start();
+            }
             _tick = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
             _tick.Tick += (_, _) =>
             {
@@ -232,9 +241,12 @@ public sealed class RemoteUi
         Place(_bar, _tech.Length > 24 ? 620 : 520, _tech.Length > 24 ? 64 : 46, "top");
         _bar.Activate();
         // other "always on top" windows (a full-screen video, another app's toolbar) can cover it: put it back on top
-        _top ??= new DispatcherTimer { Interval = TimeSpan.FromSeconds(2) };
-        _top.Tick += (_, _) => { KeepOnTop(_bar); KeepOnTop(_chat); };
-        _top.Start();
+        if (_top is null)
+        {
+            _top = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2) };
+            _top.Tick += (_, _) => { KeepOnTop(_ask); KeepOnTop(_bar); KeepOnTop(_chat); };
+            _top.Start();
+        }
     }
 
     private DispatcherTimer? _top;

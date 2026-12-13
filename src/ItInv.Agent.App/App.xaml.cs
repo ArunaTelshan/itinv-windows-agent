@@ -181,6 +181,18 @@ public static class Log
 {
     private static string File_ => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "IT Inventory Agent", "app.log");
 
+    /// <summary>A plain line (remote support's steps), so IT can see what the app did.</summary>
+    public static void Info(string text)
+    {
+        try
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(File_)!);
+            File.AppendAllText(File_, $"{DateTime.Now:s} {text}{Environment.NewLine}");
+        }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+    }
+
     public static void Error(string where, Exception? e)
     {
         try

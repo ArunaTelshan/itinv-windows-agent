@@ -33,7 +33,7 @@ internal static class VisualFx
     private static readonly object Gate = new();
     private static JsonObject? _saved;   // what the PC had; null while not changed
 
-    private static string Store => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ItInvAgent", "remote-fx.json");
+    private static string Store => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "IT Inventory Agent", "remote-fx.json");
 
     /// <summary>Simplify (true) or put everything back (false). Safe to call again and again.</summary>
     public static void Set(bool simplify)
