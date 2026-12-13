@@ -119,7 +119,7 @@ public sealed class RemoteUi
             p.SetBorderAndTitleBar(true, false);
         }
         ap.IsShownInSwitchers = false;
-        try { ap.SetIcon(Path.Combine(AppContext.BaseDirectory, "Assets", "app.ico")); } catch (Exception) { }
+        try { ap.SetIcon(System.IO.Path.Combine(AppContext.BaseDirectory, "Assets", "app.ico")); } catch (Exception) { }
         double s = GetDpiForWindow(WinRT.Interop.WindowNative.GetWindowHandle(w)) / 96.0;
         _scale = s > 0 ? s : 1;
         return w;
@@ -179,7 +179,7 @@ public sealed class RemoteUi
             var stack = new StackPanel();
             stack.Children.Add(title); stack.Children.Add(who); stack.Children.Add(what); stack.Children.Add(foot);
             _ask = MakeWindow(Surface(stack, 22), "Remote support");
-            _ask.AppWindow.Closing += (_, e) => { if (_quitting) return; e.Cancel = true; _ = Answer(false); };   // closing it = Don't allow
+            _ask.AppWindow.Closing += (win, e) => { if (_quitting) return; e.Cancel = true; _ = Answer(false); };   // closing it = Don't allow
             Place(_ask, 470, 236, "center");
             _ask.Activate();
             _tick = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
