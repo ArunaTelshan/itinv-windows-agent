@@ -27,6 +27,13 @@ internal sealed class Encoder
     private const int MaxPixels = 1536 * 1024;
 
     public int Width { get; private set; }
+
+    /// <summary>
+    /// Colour depth of new tiles (quality): 0xFF = all 24 bits (Best quality), 0xF8 = 15 bits (Balanced), 0xF0 = 12 bits
+    /// (Fastest). Fewer colours make the same picture compress several times smaller; text stays sharp, only smooth
+    /// gradients and photos get banding. Part of each tile's hash, so the cache never mixes depths.
+    /// </summary>
+    public byte Mask { get; set; } = 0xFF;
     public int Height { get; private set; }
     private int _tw, _th;
     private byte[] _cur = [], _view = [], _pix = [];
@@ -213,7 +220,7 @@ internal sealed class Encoder
     private ulong Hash(int x, int y, int w, int h)
     {
         const ulong P1 = 11400714785074694791UL, P2 = 14029467366897019727UL, P3 = 1609587929392839161UL;
-        ulong v = P3 ^ (ulong)(w * 131 + h);
+        ulong v = P3 ^ (ulong)(w * 131 + h) ^ ((ulong)Mask << 40);
         for (int r = 0; r < h; r++)
         {
             var row = _cur.AsSpan(((y + r) * Width + x) * 4, w * 4);
@@ -242,16 +249,16 @@ internal sealed class Encoder
     /// <summary>Append one tile, filtered, to the pixel buffer; returns the new length.</summary>
     private int Filter(int x, int y, int w, int h, int n)
     {
-        var b = _cur; var o = _pix; int stride = Width * 4;
+        var b = _cur; var o = _pix; int stride = Width * 4; int m = Mask;
         for (int r = 0; r < h; r++)
         {
             int row = ((y + r) * Width + x) * 4;
             for (int c = 0; c < w; c++)
             {
                 int p = row + c * 4;
-                if (c > 0) { o[n++] = (byte)(b[p] - b[p - 4]); o[n++] = (byte)(b[p + 1] - b[p - 3]); o[n++] = (byte)(b[p + 2] - b[p - 2]); }
-                else if (r > 0) { o[n++] = (byte)(b[p] - b[p - stride]); o[n++] = (byte)(b[p + 1] - b[p + 1 - stride]); o[n++] = (byte)(b[p + 2] - b[p + 2 - stride]); }
-                else { o[n++] = b[p]; o[n++] = b[p + 1]; o[n++] = b[p + 2]; }
+                if (c > 0) { o[n++] = (byte)((b[p] & m) - (b[p - 4] & m)); o[n++] = (byte)((b[p + 1] & m) - (b[p - 3] & m)); o[n++] = (byte)((b[p + 2] & m) - (b[p - 2] & m)); }
+                else if (r > 0) { o[n++] = (byte)((b[p] & m) - (b[p - stride] & m)); o[n++] = (byte)((b[p + 1] & m) - (b[p + 1 - stride] & m)); o[n++] = (byte)((b[p + 2] & m) - (b[p + 2 - stride] & m)); }
+                else { o[n++] = (byte)(b[p] & m); o[n++] = (byte)(b[p + 1] & m); o[n++] = (byte)(b[p + 2] & m); }
             }
         }
         return n;

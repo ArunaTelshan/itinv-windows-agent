@@ -137,7 +137,7 @@ public sealed class RemoteUi
 
     private void Place(Window w, int width, int height, string where)
     {
-        var wa = DisplayArea.GetFromWindowId(w.AppWindow.Id, DisplayAreaFallback.Primary).WorkArea;
+        var wa = DisplayArea.Primary.WorkArea;   // always the main screen, where people look
         int pw = (int)(width * _scale), ph = (int)(height * _scale);
         int x = where switch
         {
@@ -206,7 +206,7 @@ public sealed class RemoteUi
     {
         if (_bar is not null) return;
         var dot = new Ellipse { Width = 10, Height = 10, Fill = new SolidColorBrush(Colors.Red), VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(4, 0, 10, 0) };
-        _barText = new TextBlock { VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis };
+        _barText = new TextBlock { VerticalAlignment = VerticalAlignment.Center, TextWrapping = TextWrapping.Wrap, MaxLines = 2, TextTrimming = TextTrimming.CharacterEllipsis };
         var chatBtn = new Button { Content = "Chat", Margin = new Thickness(8, 0, 0, 0), Padding = new Thickness(10, 3, 10, 3) };
         chatBtn.Click += (_, _) => OpenChat(!_chatOpen);
         var stop = new Button { Content = "Stop", Margin = new Thickness(6, 0, 0, 0), Padding = new Thickness(12, 3, 12, 3) };
@@ -225,33 +225,53 @@ public sealed class RemoteUi
         g.Children.Add(dot); g.Children.Add(_barText); g.Children.Add(chatBtn); g.Children.Add(stop);
         _bar = MakeWindow(Surface(g, 6), "Remote support");
         _bar.AppWindow.Closing += (_, e) => { if (!_quitting) e.Cancel = true; };      // Stop is the way to end it
-        Place(_bar, 520, 46, "top");
+        Place(_bar, _tech.Length > 24 ? 620 : 520, _tech.Length > 24 ? 64 : 46, "top");
         _bar.Activate();
+        // other "always on top" windows (a full-screen video, another app's toolbar) can cover it: put it back on top
+        _top ??= new DispatcherTimer { Interval = TimeSpan.FromSeconds(2) };
+        _top.Tick += (_, _) => { KeepOnTop(_bar); KeepOnTop(_chat); };
+        _top.Start();
+    }
+
+    private DispatcherTimer? _top;
+
+    private static void KeepOnTop(Window? w)
+    {
+        if (w is null) return;
+        try { SetWindowPos(WinRT.Interop.WindowNative.GetWindowHandle(w), new IntPtr(-1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010); }   // HWND_TOPMOST; NOSIZE | NOMOVE | NOACTIVATE
+        catch (Exception) { }
     }
 
     private void ShowChat()
     {
         if (_chat is not null) return;
         // collapsed: a slim tab with an arrow (and how many messages are unread)
-        var arrow = new TextBlock { Text = "◀", FontSize = 14, HorizontalAlignment = HorizontalAlignment.Center };
+        var icon = new FontIcon { Glyph = "\uE8BD", FontSize = 18, HorizontalAlignment = HorizontalAlignment.Center };       // message
+        var arrow = new FontIcon { Glyph = "\uE76B", FontSize = 12, HorizontalAlignment = HorizontalAlignment.Center, Opacity = 0.8 };   // chevron left
         _tabBadge = new TextBlock { FontSize = 12, HorizontalAlignment = HorizontalAlignment.Center, Foreground = new SolidColorBrush(Colors.Red), FontWeight = FontWeights.SemiBold };
-        var tabStack = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Spacing = 6 };
-        tabStack.Children.Add(arrow); tabStack.Children.Add(_tabBadge);
+        var tabStack = new StackPanel { VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Center, Spacing = 8 };
+        tabStack.Children.Add(icon); tabStack.Children.Add(arrow); tabStack.Children.Add(_tabBadge);
         _tabPart = new Grid { Background = new SolidColorBrush(Colors.Transparent) };
         _tabPart.Children.Add(tabStack);
         _tabPart.Tapped += (_, _) => OpenChat(true);
         ToolTipService.SetToolTip(_tabPart, "Chat with IT");
 
         // open: messages and a reply box
-        var head = new Grid { Margin = new Thickness(0, 0, 0, 8) };
-        var headText = new TextBlock { Text = "Chat with " + _tech, FontWeight = FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center };
-        var close = new Button { Content = "▶", HorizontalAlignment = HorizontalAlignment.Right, Padding = new Thickness(8, 2, 8, 2) };
+        // "Chat with IT", and who it is underneath (wraps, so a long name shows in full)
+        var head = new Grid { Margin = new Thickness(0, 0, 0, 8), ColumnSpacing = 8 };
+        head.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        head.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        var headText = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+        headText.Children.Add(new TextBlock { Text = "Chat with IT", FontWeight = FontWeights.SemiBold, FontSize = 15 });
+        headText.Children.Add(new TextBlock { Text = _tech, FontSize = 12, Opacity = 0.7, TextWrapping = TextWrapping.Wrap });
+        var close = new Button { Content = new FontIcon { Glyph = "\uE76C", FontSize = 12 }, VerticalAlignment = VerticalAlignment.Top, Padding = new Thickness(8, 6, 8, 6) };   // chevron right
         ToolTipService.SetToolTip(close, "Hide the chat");
         close.Click += (_, _) => OpenChat(false);
+        Grid.SetColumn(close, 1);
         head.Children.Add(headText); head.Children.Add(close);
         _messages = new StackPanel { Spacing = 6 };
         _scroll = new ScrollViewer { Content = _messages, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
-        _chatNote = new TextBlock { Opacity = 0.7, FontSize = 12, TextWrapping = TextWrapping.Wrap, Text = "Messages from IT appear here. You can reply." };
+        _chatNote = new TextBlock { Opacity = 0.7, FontSize = 12, TextWrapping = TextWrapping.Wrap, Text = "Messages from IT show here. Write below to reply." };
         _messages.Children.Add(_chatNote);
         _input = new TextBox { PlaceholderText = "Write a reply", MaxLength = 2000, TextWrapping = TextWrapping.Wrap };
         _input.KeyDown += async (_, e) =>
@@ -279,7 +299,7 @@ public sealed class RemoteUi
         root.Children.Add(_panelPart);
         _chat = MakeWindow(Surface(root, 6), "Chat with IT");
         _chat.AppWindow.Closing += (_, e) => { if (_quitting) return; e.Cancel = true; OpenChat(false); };
-        Place(_chat, 34, 110, "right");
+        Place(_chat, 40, 120, "right");
         _chat.Activate();
         _bar?.Activate();          // the bar stays the one in front
     }
@@ -292,7 +312,7 @@ public sealed class RemoteUi
         _tabPart.Visibility = open ? Visibility.Collapsed : Visibility.Visible;
         _panelPart.Visibility = open ? Visibility.Visible : Visibility.Collapsed;
         if (open) { Place(_chat, 340, 460, "right"); if (_tabBadge is not null) _tabBadge.Text = ""; ScrollDown(); }
-        else Place(_chat, 34, 110, "right");
+        else Place(_chat, 40, 120, "right");
     }
 
     private void AddMessages(JsonArray chat)
@@ -355,7 +375,7 @@ public sealed class RemoteUi
 
     private void Quit()
     {
-        _tick?.Stop();
+        _tick?.Stop(); _top?.Stop();
         _quitting = true;
         CloseWindow(ref _ask); CloseWindow(ref _bar); CloseWindow(ref _chat);
         try { _instance?.ReleaseMutex(); } catch (ApplicationException) { }
@@ -364,4 +384,7 @@ public sealed class RemoteUi
 
     [System.Runtime.InteropServices.DllImport("user32.dll")]
     private static extern uint GetDpiForWindow(IntPtr hwnd);
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern bool SetWindowPos(IntPtr hwnd, IntPtr after, int x, int y, int cx, int cy, uint flags);
 }

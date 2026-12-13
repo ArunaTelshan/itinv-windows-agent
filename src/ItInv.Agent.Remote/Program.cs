@@ -80,7 +80,21 @@ internal sealed class Session(Settings s)
     private readonly ConcurrentQueue<JsonObject> _input = new();
     private readonly ManualResetEventSlim _done = new();
     private readonly object _paceLock = new();
-    private readonly Queue<(uint Seq, int Bytes)> _inflight = new();
+    private readonly Queue<(uint Seq, int Bytes, long At)> _inflight = new();
+
+    // Quality, as the technician chose it in the viewer: "auto" (default), "best", "balanced" or "fast". The level in
+    // use: 0 Best quality (24-bit colour, up to 20 updates/s), 1 Balanced (15-bit, 15/s), 2 Fastest (12-bit, 10/s).
+    // Auto starts Balanced and moves by what the link does: how long small updates take to be acknowledged, and how
+    // often the screen had changes that had to wait for the link.
+    private static readonly byte[] LevelMask = [0xFF, 0xF8, 0xF0];
+    private static readonly int[] LevelGap = [50, 66, 100];
+    private static readonly int[] LevelBytes = [512 * 1024, 256 * 1024, 128 * 1024];
+    private static readonly string[] LevelName = ["best", "balanced", "fast"];
+    private volatile string _quality = "auto";
+    private volatile int _level = 1;
+    private double _ackMs = -1;
+    private long _waitMs, _evalAt, _lastLoop;
+    private int _goodRuns;
     private int _inflightBytes;
     private long _lastSend;
     private readonly Link _link = new();
@@ -197,6 +211,13 @@ internal sealed class Session(Settings s)
             case "full":
                 _full = true;
                 return;
+            case "q":
+                var q = Program.Str(m, "mode");
+                if (q is not ("auto" or "best" or "balanced" or "fast")) return;
+                _quality = q;
+                if (q != "auto") SetLevel(Array.IndexOf(LevelName, q));
+                else TellQuality();
+                return;
             case "mon":
                 if (m["i"] is JsonValue iv && iv.TryGetValue(out int i)) _monitor = Math.Clamp(i, 0, 15);
                 return;
@@ -212,8 +233,40 @@ internal sealed class Session(Settings s)
 
     private void Ack(long n)
     {
+        long now = Environment.TickCount64;
         lock (_paceLock)
-            while (_inflight.Count > 0 && _inflight.Peek().Seq <= n) _inflightBytes -= _inflight.Dequeue().Bytes;
+            while (_inflight.Count > 0 && _inflight.Peek().Seq <= n)
+            {
+                var x = _inflight.Dequeue();
+                _inflightBytes -= x.Bytes;
+                // the link's delay, from small updates (a big one also measures its own transfer time)
+                if (x.Bytes <= 32 * 1024) _ackMs = _ackMs < 0 ? now - x.At : _ackMs * 0.7 + (now - x.At) * 0.3;
+            }
+    }
+
+    /// <summary>A new level: better = the whole screen again at that quality (what is shown keeps its old colours otherwise).</summary>
+    private void SetLevel(int level)
+    {
+        level = Math.Clamp(level, 0, 2);
+        int was = _level;
+        _level = level;
+        if (level < was) _full = true;
+        TellQuality();
+    }
+
+    private void TellQuality() => Send(new JsonObject { ["t"] = "quality", ["mode"] = _quality, ["level"] = LevelName[_level] });
+
+    /// <summary>Auto: every 3 s, a step down when the link is slow, a step up after 6 s of a quick one.</summary>
+    private void AutoQuality(long now)
+    {
+        if (_quality != "auto" || now < _evalAt) return;
+        long span = now - (_evalAt - 3000);
+        double waited = span > 0 ? (double)_waitMs / span : 0;
+        _evalAt = now + 3000; _waitMs = 0;
+        double ack = _ackMs;
+        if (ack > 450 || waited > 0.6) { _goodRuns = 0; if (_level < 2) SetLevel(_level + 1); }
+        else if (ack >= 0 && ack < 180 && waited < 0.2) { if (++_goodRuns >= 2 && _level > 0) { _goodRuns = 0; SetLevel(_level - 1); } }
+        else _goodRuns = 0;
     }
 
     /// <summary>At most 2 updates or 512 KB on the way, and 20 a second: the screen never queues up behind a slow link.</summary>
@@ -222,13 +275,15 @@ internal sealed class Session(Settings s)
         lock (_paceLock)
         {
             if (_inflight.Count > 0 && now - _lastSend > 5000) { _inflight.Clear(); _inflightBytes = 0; }   // acks lost: start over
-            return _inflight.Count < 2 && _inflightBytes < 512 * 1024 && now - _lastSend >= 50;
+            return _inflight.Count < 2 && _inflightBytes < LevelBytes[_level] && now - _lastSend >= LevelGap[_level];
         }
     }
 
+    private bool LinkBusy() { lock (_paceLock) return _inflight.Count >= 2 || _inflightBytes >= LevelBytes[_level]; }
+
     private void Sent(uint seq, int bytes, long now)
     {
-        lock (_paceLock) { _inflight.Enqueue((seq, bytes)); _inflightBytes += bytes; _lastSend = now; }
+        lock (_paceLock) { _inflight.Enqueue((seq, bytes, now)); _inflightBytes += bytes; _lastSend = now; }
     }
 
     private void CaptureLoop()
@@ -277,6 +332,8 @@ internal sealed class Session(Settings s)
                     foreach (var x in Capture.Monitors())
                         mons.Add((JsonNode)new JsonObject { ["i"] = x.Index, ["w"] = x.Width, ["h"] = x.Height, ["primary"] = x.Left == 0 && x.Top == 0 });
                     Send(new JsonObject { ["t"] = "hello", ["w"] = cap.Width, ["h"] = cap.Height, ["mon"] = mon, ["mons"] = mons, ["desk"] = deskName });
+                    TellQuality();
+                    if (_evalAt == 0) _evalAt = now + 3000;
                 }
                 if (_full)
                 {
@@ -295,11 +352,16 @@ internal sealed class Session(Settings s)
                 if (cap.Next(16, enc) < 0) { cap.Close(); continue; }
                 var shape = enc.TakeShape();
                 if (shape is not null) _link.SendBinary(shape);
-                if (enc.HasWork && CanSend(now))
+                enc.Mask = LevelMask[_level];
+                bool work = enc.HasWork;
+                if (work && CanSend(now))
                 {
                     var frame = enc.Build(out uint seq);
                     if (frame is not null) { Sent(seq, frame.Length, now); _link.SendBinary(frame); }
                 }
+                else if (work && _lastLoop > 0 && LinkBusy()) _waitMs += now - _lastLoop;   // changes waiting for the link
+                _lastLoop = now;
+                AutoQuality(now);
             }
         }
         catch (Exception e)
