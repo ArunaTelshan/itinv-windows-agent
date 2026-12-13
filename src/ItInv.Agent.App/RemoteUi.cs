@@ -42,6 +42,7 @@ public sealed class RemoteUi
     {
         _instance = new Mutex(true, InstanceName, out bool first);
         if (!first) { Quit(); return; }
+        VisualFx.RestoreLeftover();   // an earlier session that ended without putting the wallpaper / animations back
         _ = Loop();
     }
 
@@ -76,6 +77,9 @@ public sealed class RemoteUi
         _sid = J.S(d, "sid");
         _tech = J.S(d, "tech") is { Length: > 0 } t ? t : "IT";
         bool viewer = J.B(d, "viewer");
+        // while IT is connected: wallpaper and animations off (less to send), back as they were at the end
+        if (phase == "on" && viewer) VisualFx.Set(J.B(d, "fx", true));
+        else if (phase == "ended") VisualFx.Set(false);
         if (phase == "asking")
         {
             _askLeft = (int)J.L(d, "askLeft");
@@ -376,6 +380,7 @@ public sealed class RemoteUi
     private void Quit()
     {
         _tick?.Stop(); _top?.Stop();
+        VisualFx.Set(false);
         _quitting = true;
         CloseWindow(ref _ask); CloseWindow(ref _bar); CloseWindow(ref _chat);
         try { _instance?.ReleaseMutex(); } catch (ApplicationException) { }

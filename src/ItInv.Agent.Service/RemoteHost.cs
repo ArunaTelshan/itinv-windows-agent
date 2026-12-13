@@ -46,6 +46,8 @@ public sealed class RemoteHost(ILogger<RemoteHost> log, EngineHost engine) : Bac
         public DateTime AskUntil { get; set; }
         public bool Viewer { get; set; }
         public bool Locked { get; set; }
+        /// <summary>Wallpaper and animations off on the person's screen while connected (the viewer can switch it off).</summary>
+        public bool Fx { get; set; } = true;
         public SessionLauncher.Helper? Helper { get; set; }
         public TaskCompletionSource<bool> Answer { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public List<JsonObject> Chat { get; } = [];
@@ -206,6 +208,7 @@ public sealed class RemoteHost(ILogger<RemoteHost> log, EngineHost engine) : Bac
                 {
                     case "viewer": lock (_lock) { live.Viewer = true; Bump(); } break;
                     case "chat": AddChat(live, "it", S(m, "text")); break;
+                    case "fx": lock (_lock) { live.Fx = m["on"] is JsonValue fv && fv.TryGetValue(out bool fon) && fon; Bump(); } break;
                     case "log": log.LogInformation("remote helper: {Text}", S(m, "text", 500)); break;
                     case "end": lock (_lock) live.Why ??= S(m, "why", 300); break;
                 }
@@ -350,7 +353,7 @@ public sealed class RemoteHost(ILogger<RemoteHost> log, EngineHost engine) : Bac
         if (l is null || !Mine(l, who)) { o["phase"] = "none"; return o; }
         o["sid"] = l.Sid; o["phase"] = l.Phase; o["tech"] = l.Tech; o["mode"] = l.Mode; o["why"] = l.Why;
         o["askLeft"] = l.Phase == "asking" ? Math.Max(0, (int)(l.AskUntil - DateTime.UtcNow).TotalSeconds) : 0;
-        o["viewer"] = l.Viewer; o["locked"] = l.Locked;
+        o["viewer"] = l.Viewer; o["locked"] = l.Locked; o["fx"] = l.Fx;
         var chat = new JsonArray();
         foreach (var c in l.Chat.Skip(Math.Max(0, l.Chat.Count - 50))) chat.Add(c.DeepClone());
         o["chat"] = chat;

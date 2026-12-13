@@ -221,6 +221,10 @@ internal sealed class Session(Settings s)
             case "mon":
                 if (m["i"] is JsonValue iv && iv.TryGetValue(out int i)) _monitor = Math.Clamp(i, 0, 15);
                 return;
+            case "fx":
+                // "Simplify the PC's screen while connected" (the viewer's switch): the app in the person's session does it
+                if (m["on"] is JsonValue fv && fv.TryGetValue(out bool fon)) Program.Out(new JsonObject { ["t"] = "fx", ["on"] = fon });
+                return;
             case "chat":
                 var said = Program.Str(m, "text").Trim();
                 if (said.Length > 0) Program.Out(new JsonObject { ["t"] = "chat", ["text"] = said });
