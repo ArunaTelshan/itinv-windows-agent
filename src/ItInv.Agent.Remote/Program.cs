@@ -275,7 +275,7 @@ internal sealed class Session(Settings s)
                     if (enc.Width != cap.Width || enc.Height != cap.Height) { enc.Init(cap.Width, cap.Height); _full = true; }
                     var mons = new JsonArray();
                     foreach (var x in Capture.Monitors())
-                        mons.Add(new JsonObject { ["i"] = x.Index, ["w"] = x.Width, ["h"] = x.Height, ["primary"] = x.Left == 0 && x.Top == 0 });
+                        mons.Add((JsonNode)new JsonObject { ["i"] = x.Index, ["w"] = x.Width, ["h"] = x.Height, ["primary"] = x.Left == 0 && x.Top == 0 });
                     Send(new JsonObject { ["t"] = "hello", ["w"] = cap.Width, ["h"] = cap.Height, ["mon"] = mon, ["mons"] = mons, ["desk"] = deskName });
                 }
                 if (_full)
