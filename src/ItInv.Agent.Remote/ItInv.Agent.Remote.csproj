@@ -1,0 +1,23 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- The remote support helper: started by the service as SYSTEM in the console session, for one session only.
+       Windows subsystem (no console window); talks to the service over its stdin/stdout. -->
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <RootNamespace>ItInv.Agent.Remote</RootNamespace>
+    <AssemblyName>ItInv.Agent.Remote</AssemblyName>
+    <Product>IT Inventory Agent</Product>
+    <Company>IT Inventory Agent contributors</Company>
+    <Copyright>Apache-2.0</Copyright>
+    <Version>0.5.0</Version>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <PublishAot>true</PublishAot>
+    <IsAotCompatible>true</IsAotCompatible>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+  </PropertyGroup>
+
+</Project>

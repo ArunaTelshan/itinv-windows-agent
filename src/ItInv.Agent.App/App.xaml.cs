@@ -12,6 +12,8 @@ namespace ItInv.Agent.App;
 ///   --tray    started at sign-in: only the notification-area icon, unless the inventory turned it off. The window
 ///             is made only when opened and ended when closed, so the app sitting there all day stays small.
 ///   --setup   "Connect this PC", started as administrator by the app itself: only the connect page, no tray
+///   --remote  started by the service for a remote support session: the question, the bar with Stop and the chat
+///             (<see cref="RemoteUi"/>); separate from the tray copy, and it ends with the session
 /// </summary>
 public partial class App : Application
 {
@@ -19,6 +21,7 @@ public partial class App : Application
     private MainWindow? _window;
     private TaskbarIcon? _tray;
     private Mutex? _instance;
+    private RemoteUi? _remote;
     private EventWaitHandle? _showSignal;
     public static bool Exiting { get; private set; }
     public static bool SetupMode { get; private set; }
@@ -39,6 +42,12 @@ public partial class App : Application
         bool trayOnly = argv.Any(a => a.Equals("--tray", StringComparison.OrdinalIgnoreCase));
         // closing the window must not end the app while its icon is in the notification area
         DispatcherShutdownMode = DispatcherShutdownMode.OnExplicitShutdown;
+        if (argv.Any(a => a.Equals("--remote", StringComparison.OrdinalIgnoreCase)))
+        {
+            _remote = new RemoteUi();
+            _remote.Start();
+            return;
+        }
         SetupMode = argv.Any(a => a.Equals("--setup", StringComparison.OrdinalIgnoreCase)) && ServiceClient.IsElevated();
 
         if (!SetupMode)

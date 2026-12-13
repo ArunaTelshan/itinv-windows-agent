@@ -1,0 +1,367 @@
+using System.Text.Json.Nodes;
+using Microsoft.UI;
+using Microsoft.UI.Text;
+using Microsoft.UI.Windowing;
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Documents;
+using Microsoft.UI.Xaml.Input;
+using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Xaml.Shapes;
+
+namespace ItInv.Agent.App;
+
+/// <summary>
+/// "--remote": the service starts the app like this in the signed-in person's session for one remote support session.
+///  - Ask the person: a question, "Name from IT wants to see and control your screen" - Allow / Don't allow (30 s)
+///  - while connected: a small bar at the top of the screen, "Name from IT is controlling this PC", with Stop (always,
+///    in every mode), and a chat tab at the right edge (a small arrow) that opens by itself when IT writes
+/// Everything comes from the service (pipe: rc-events, rc-answer, rc-stop, rc-chat), only for this person's session.
+/// The windows are built in code (no XAML), always on top and kept out of Alt+Tab.
+/// </summary>
+public sealed class RemoteUi
+{
+    private const string InstanceName = @"Local\ItInvAgentRemote";
+    private Mutex? _instance;
+    private Window? _ask, _bar, _chat;
+    private string _sid = "", _tech = "IT", _phase = "";
+    private int _v = -1, _lastChat, _askLeft;
+    private bool _chatOpen, _answered, _quitting;
+    private double _scale = 1;
+    private DispatcherTimer? _tick;
+
+    // the parts that change
+    private TextBlock? _askCount, _barText, _tabBadge, _chatNote;
+    private Button? _allow, _deny, _stop, _send;
+    private StackPanel? _messages;
+    private ScrollViewer? _scroll;
+    private TextBox? _input;
+    private Grid? _tabPart, _panelPart;
+
+    public void Start()
+    {
+        _instance = new Mutex(true, InstanceName, out bool first);
+        if (!first) { Quit(); return; }
+        _ = Loop();
+    }
+
+    private async Task Loop()
+    {
+        int misses = 0;
+        try
+        {
+            while (true)
+            {
+                var r = await ServiceClient.Call(new JsonObject { ["cmd"] = "rc-events", ["v"] = _v.ToString() });
+                if (!r.Ok || r.Data is null)
+                {
+                    if (++misses > 5) break;
+                    await Task.Delay(2000);
+                    continue;
+                }
+                misses = 0;
+                _v = (int)J.L(r.Data, "v");
+                string phase = J.S(r.Data, "phase");
+                if (phase is "none" or "") break;
+                Apply(r.Data, phase);
+                if (phase == "ended") { await Task.Delay(6000); break; }
+            }
+        }
+        catch (Exception e) { Log.Error("remote", e); }
+        Quit();
+    }
+
+    private void Apply(JsonObject d, string phase)
+    {
+        _sid = J.S(d, "sid");
+        _tech = J.S(d, "tech") is { Length: > 0 } t ? t : "IT";
+        bool viewer = J.B(d, "viewer");
+        if (phase == "asking")
+        {
+            _askLeft = (int)J.L(d, "askLeft");
+            ShowAsk();
+        }
+        else if (_ask is not null) { _quitting = true; CloseWindow(ref _ask); _quitting = false; _tick?.Stop(); }
+
+        if (phase == "on" && _phase != "on") { ShowBar(); ShowChat(); }
+        _phase = phase;
+        if (_barText is not null)
+        {
+            _barText.Inlines.Clear();
+            if (phase == "ended")
+            {
+                _barText.Inlines.Add(new Run { Text = "Remote support ended. " + J.S(d, "why") });
+                if (_stop is not null) _stop.Visibility = Visibility.Collapsed;
+                if (_input is not null) _input.IsEnabled = false;
+                if (_send is not null) _send.IsEnabled = false;
+            }
+            else
+            {
+                _barText.Inlines.Add(new Run { Text = _tech, FontWeight = FontWeights.SemiBold });
+                _barText.Inlines.Add(new Run { Text = viewer ? " from IT is controlling this PC" : " from IT is connecting to this PC..." });
+            }
+        }
+        if (d["chat"] is JsonArray chat) AddMessages(chat);
+    }
+
+    // ── windows ──────────────────────────────────────────────────────────────────────────────────
+
+    private Window MakeWindow(UIElement content, string title)
+    {
+        var w = new Window { Content = content, Title = title };
+        var ap = w.AppWindow;
+        if (ap.Presenter is OverlappedPresenter p)
+        {
+            p.IsAlwaysOnTop = true;
+            p.IsResizable = false;
+            p.IsMaximizable = false;
+            p.IsMinimizable = false;
+            p.SetBorderAndTitleBar(true, false);
+        }
+        ap.IsShownInSwitchers = false;
+        try { ap.SetIcon(Path.Combine(AppContext.BaseDirectory, "Assets", "app.ico")); } catch (Exception) { }
+        double s = GetDpiForWindow(WinRT.Interop.WindowNative.GetWindowHandle(w)) / 96.0;
+        _scale = s > 0 ? s : 1;
+        return w;
+    }
+
+    private static Brush B(string key, Windows.UI.Color fallback) =>
+        Application.Current.Resources.TryGetValue(key, out var v) && v is Brush b ? b : new SolidColorBrush(fallback);
+
+    private static Grid Surface(UIElement child, double padding)
+    {
+        var g = new Grid { Background = B("ApplicationPageBackgroundThemeBrush", Colors.White), Padding = new Thickness(padding) };
+        g.Children.Add(child);
+        return g;
+    }
+
+    private void Place(Window w, int width, int height, string where)
+    {
+        var wa = DisplayArea.GetFromWindowId(w.AppWindow.Id, DisplayAreaFallback.Primary).WorkArea;
+        int pw = (int)(width * _scale), ph = (int)(height * _scale);
+        int x = where switch
+        {
+            "right" => wa.X + wa.Width - pw,
+            _ => wa.X + (wa.Width - pw) / 2,
+        };
+        int y = where switch
+        {
+            "top" => wa.Y + (int)(6 * _scale),
+            _ => wa.Y + (wa.Height - ph) / 2,
+        };
+        w.AppWindow.MoveAndResize(new Windows.Graphics.RectInt32(x, y, pw, ph));
+    }
+
+    private void ShowAsk()
+    {
+        if (_ask is null)
+        {
+            var title = new TextBlock { FontSize = 18, FontWeight = FontWeights.SemiBold, Text = "Remote support", Margin = new Thickness(0, 0, 0, 8) };
+            var who = new TextBlock { TextWrapping = TextWrapping.Wrap, FontSize = 14 };
+            who.Inlines.Add(new Run { Text = _tech, FontWeight = FontWeights.SemiBold });
+            who.Inlines.Add(new Run { Text = " from IT wants to see and control your screen." });
+            var what = new TextBlock
+            {
+                TextWrapping = TextWrapping.Wrap, Opacity = 0.75, Margin = new Thickness(0, 6, 0, 0),
+                Text = "They will see everything on your screen and can use your mouse and keyboard. You can stop it at any time.",
+            };
+            _askCount = new TextBlock { Opacity = 0.75, VerticalAlignment = VerticalAlignment.Center };
+            _deny = new Button { Content = "Don't allow", MinWidth = 110 };
+            _allow = new Button { Content = "Allow", MinWidth = 110, Style = Application.Current.Resources.TryGetValue("AccentButtonStyle", out var st) ? st as Style : null };
+            _deny.Click += async (_, _) => await Answer(false);
+            _allow.Click += async (_, _) => await Answer(true);
+            var buttons = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, HorizontalAlignment = HorizontalAlignment.Right };
+            buttons.Children.Add(_deny);
+            buttons.Children.Add(_allow);
+            var foot = new Grid { Margin = new Thickness(0, 18, 0, 0) };
+            foot.Children.Add(_askCount);
+            foot.Children.Add(buttons);
+            var stack = new StackPanel();
+            stack.Children.Add(title); stack.Children.Add(who); stack.Children.Add(what); stack.Children.Add(foot);
+            _ask = MakeWindow(Surface(stack, 22), "Remote support");
+            _ask.AppWindow.Closing += (_, e) => { if (_quitting) return; e.Cancel = true; _ = Answer(false); };   // closing it = Don't allow
+            Place(_ask, 470, 236, "center");
+            _ask.Activate();
+            _tick = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
+            _tick.Tick += (_, _) =>
+            {
+                if (_askLeft > 0) _askLeft--;
+                if (_askCount is not null) _askCount.Text = _answered ? "" : "Answer in " + _askLeft + " s";
+            };
+            _tick.Start();
+        }
+        if (_askCount is not null) _askCount.Text = _answered ? "" : "Answer in " + _askLeft + " s";
+    }
+
+    private async Task Answer(bool allow)
+    {
+        if (_answered) return;
+        _answered = true;
+        if (_allow is not null) _allow.IsEnabled = false;
+        if (_deny is not null) _deny.IsEnabled = false;
+        await ServiceClient.Call(new JsonObject { ["cmd"] = "rc-answer", ["sid"] = _sid, ["allow"] = allow ? "yes" : "no" });
+    }
+
+    private void ShowBar()
+    {
+        if (_bar is not null) return;
+        var dot = new Ellipse { Width = 10, Height = 10, Fill = new SolidColorBrush(Colors.Red), VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(4, 0, 10, 0) };
+        _barText = new TextBlock { VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis };
+        var chatBtn = new Button { Content = "Chat", Margin = new Thickness(8, 0, 0, 0), Padding = new Thickness(10, 3, 10, 3) };
+        chatBtn.Click += (_, _) => OpenChat(!_chatOpen);
+        var stop = new Button { Content = "Stop", Margin = new Thickness(6, 0, 0, 0), Padding = new Thickness(12, 3, 12, 3) };
+        stop.Click += async (_, _) =>
+        {
+            stop.IsEnabled = false;
+            await ServiceClient.Call(new JsonObject { ["cmd"] = "rc-stop", ["sid"] = _sid });
+        };
+        _stop = stop;
+        var g = new Grid { VerticalAlignment = VerticalAlignment.Center };
+        g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        Grid.SetColumn(_barText, 1); Grid.SetColumn(chatBtn, 2); Grid.SetColumn(stop, 3);
+        g.Children.Add(dot); g.Children.Add(_barText); g.Children.Add(chatBtn); g.Children.Add(stop);
+        _bar = MakeWindow(Surface(g, 6), "Remote support");
+        _bar.AppWindow.Closing += (_, e) => { if (!_quitting) e.Cancel = true; };      // Stop is the way to end it
+        Place(_bar, 520, 46, "top");
+        _bar.Activate();
+    }
+
+    private void ShowChat()
+    {
+        if (_chat is not null) return;
+        // collapsed: a slim tab with an arrow (and how many messages are unread)
+        var arrow = new TextBlock { Text = "◀", FontSize = 14, HorizontalAlignment = HorizontalAlignment.Center };
+        _tabBadge = new TextBlock { FontSize = 12, HorizontalAlignment = HorizontalAlignment.Center, Foreground = new SolidColorBrush(Colors.Red), FontWeight = FontWeights.SemiBold };
+        var tabStack = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Spacing = 6 };
+        tabStack.Children.Add(arrow); tabStack.Children.Add(_tabBadge);
+        _tabPart = new Grid { Background = new SolidColorBrush(Colors.Transparent) };
+        _tabPart.Children.Add(tabStack);
+        _tabPart.Tapped += (_, _) => OpenChat(true);
+        ToolTipService.SetToolTip(_tabPart, "Chat with IT");
+
+        // open: messages and a reply box
+        var head = new Grid { Margin = new Thickness(0, 0, 0, 8) };
+        var headText = new TextBlock { Text = "Chat with " + _tech, FontWeight = FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center };
+        var close = new Button { Content = "▶", HorizontalAlignment = HorizontalAlignment.Right, Padding = new Thickness(8, 2, 8, 2) };
+        ToolTipService.SetToolTip(close, "Hide the chat");
+        close.Click += (_, _) => OpenChat(false);
+        head.Children.Add(headText); head.Children.Add(close);
+        _messages = new StackPanel { Spacing = 6 };
+        _scroll = new ScrollViewer { Content = _messages, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
+        _chatNote = new TextBlock { Opacity = 0.7, FontSize = 12, TextWrapping = TextWrapping.Wrap, Text = "Messages from IT appear here. You can reply." };
+        _messages.Children.Add(_chatNote);
+        _input = new TextBox { PlaceholderText = "Write a reply", MaxLength = 2000, TextWrapping = TextWrapping.Wrap };
+        _input.KeyDown += async (_, e) =>
+        {
+            if (e.Key != Windows.System.VirtualKey.Enter) return;
+            e.Handled = true;
+            await Send();
+        };
+        _send = new Button { Content = "Send", Margin = new Thickness(6, 0, 0, 0), VerticalAlignment = VerticalAlignment.Bottom };
+        _send.Click += async (_, _) => await Send();
+        var reply = new Grid { Margin = new Thickness(0, 8, 0, 0) };
+        reply.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        reply.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        Grid.SetColumn(_send, 1);
+        reply.Children.Add(_input); reply.Children.Add(_send);
+        _panelPart = new Grid { Visibility = Visibility.Collapsed };
+        _panelPart.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        _panelPart.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+        _panelPart.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        Grid.SetRow(_scroll, 1); Grid.SetRow(reply, 2);
+        _panelPart.Children.Add(head); _panelPart.Children.Add(_scroll); _panelPart.Children.Add(reply);
+
+        var root = new Grid();
+        root.Children.Add(_tabPart);
+        root.Children.Add(_panelPart);
+        _chat = MakeWindow(Surface(root, 6), "Chat with IT");
+        _chat.AppWindow.Closing += (_, e) => { if (_quitting) return; e.Cancel = true; OpenChat(false); };
+        Place(_chat, 34, 110, "right");
+        _chat.Activate();
+        _bar?.Activate();          // the bar stays the one in front
+    }
+
+    /// <summary>Open (a panel at the right edge) or fold back to the small arrow tab. Never takes the keyboard by itself.</summary>
+    private void OpenChat(bool open)
+    {
+        if (_chat is null || _tabPart is null || _panelPart is null) return;
+        _chatOpen = open;
+        _tabPart.Visibility = open ? Visibility.Collapsed : Visibility.Visible;
+        _panelPart.Visibility = open ? Visibility.Visible : Visibility.Collapsed;
+        if (open) { Place(_chat, 340, 460, "right"); if (_tabBadge is not null) _tabBadge.Text = ""; ScrollDown(); }
+        else Place(_chat, 34, 110, "right");
+    }
+
+    private void AddMessages(JsonArray chat)
+    {
+        if (_messages is null) return;
+        bool fromIt = false;
+        foreach (var m in chat)
+        {
+            int n = (int)J.L(m, "n");
+            if (n <= _lastChat) continue;
+            _lastChat = n;
+            bool mine = J.S(m, "from") == "pc";
+            fromIt |= !mine;
+            var text = new TextBlock { Text = J.S(m, "text"), TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true };
+            var when = new TextBlock { Text = (mine ? "You" : _tech) + "  " + J.S(m, "at"), FontSize = 11, Opacity = 0.7 };
+            if (mine) { var fg = B("TextOnAccentFillColorPrimaryBrush", Colors.White); text.Foreground = fg; when.Foreground = fg; }
+            var inner = new StackPanel { Spacing = 2 };
+            inner.Children.Add(when); inner.Children.Add(text);
+            _messages.Children.Add(new Border
+            {
+                Child = inner, CornerRadius = new CornerRadius(8), Padding = new Thickness(10, 6, 10, 6), MaxWidth = 260,
+                HorizontalAlignment = mine ? HorizontalAlignment.Right : HorizontalAlignment.Left,
+                Background = mine ? B("AccentFillColorDefaultBrush", Colors.SteelBlue) : B("CardBackgroundFillColorDefaultBrush", Colors.WhiteSmoke),
+            });
+        }
+        if (fromIt)
+        {
+            if (!_chatOpen) OpenChat(true);                    // it opens by itself when IT writes
+            else ScrollDown();
+        }
+        else ScrollDown();
+    }
+
+    private void ScrollDown()
+    {
+        if (_scroll is null) return;
+        _scroll.UpdateLayout();
+        _scroll.ChangeView(null, _scroll.ScrollableHeight, null, true);
+    }
+
+    private async Task Send()
+    {
+        if (_input is null || _send is null) return;
+        string text = _input.Text.Trim();
+        if (text.Length == 0) return;
+        _send.IsEnabled = false;
+        var r = await ServiceClient.Call(new JsonObject { ["cmd"] = "rc-chat", ["sid"] = _sid, ["text"] = text });
+        _send.IsEnabled = _phase == "on";
+        if (r.Ok) _input.Text = "";
+        else if (_chatNote is not null) _chatNote.Text = "Not sent: " + r.Message;
+    }
+
+    private void CloseWindow(ref Window? w)
+    {
+        if (w is null) return;
+        var x = w;
+        w = null;
+        try { x.Close(); } catch (Exception) { }
+    }
+
+    private void Quit()
+    {
+        _tick?.Stop();
+        _quitting = true;
+        CloseWindow(ref _ask); CloseWindow(ref _bar); CloseWindow(ref _chat);
+        try { _instance?.ReleaseMutex(); } catch (ApplicationException) { }
+        Application.Current.Exit();
+    }
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern uint GetDpiForWindow(IntPtr hwnd);
+}

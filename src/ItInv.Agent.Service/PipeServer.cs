@@ -22,7 +22,7 @@ public sealed record Caller(string Sid, string Name, bool Admin, uint Pid, uint 
 ///  - "setup" (connect a PC that has no agent to an inventory server) only for an elevated administrator, and only
 ///    while no agent is installed: pointing the agent at another server would hand that server control of the PC.
 /// </summary>
-public sealed class PipeServer(ILogger<PipeServer> log, EngineHost engine, Tools tools, Details details) : BackgroundService
+public sealed class PipeServer(ILogger<PipeServer> log, EngineHost engine, Tools tools, Details details, RemoteHost remote) : BackgroundService
 {
     private readonly ConcurrentDictionary<string, DateTime> _lastTool = new();
     private static readonly string? OwnSid = WindowsIdentity.GetCurrent().User?.Value;
@@ -81,12 +81,13 @@ public sealed class PipeServer(ILogger<PipeServer> log, EngineHost engine, Tools
                 else
                 {
                     cmd = ReadCmd(line);
-                    reply = Run(cmd, who, line);
+                    // the person's app waits here for the remote session's next change (long poll, up to 12 s)
+                    reply = cmd == "rc-events" ? await remote.Events(who, int.TryParse(ReadString(line, "v", 10), out var v) ? v : -1) : Run(cmd, who, line);
                 }
             }
             // the app reads hello / status / info every few seconds while it is open: only actions and refusals go to
             // Event Viewer, reads stay at Debug level (not written there)
-            var level = cmd is "hello" or "status" or "info" or "whoami" && who is not null ? LogLevel.Debug : LogLevel.Information;
+            var level = cmd is "hello" or "status" or "info" or "whoami" or "rc-events" && who is not null ? LogLevel.Debug : LogLevel.Information;
             log.Log(level, "pipe: {Cmd} from {User} (pid {Pid}, session {Session}, {Exe}) {Why}", cmd, who?.Name ?? "unknown", who?.Pid, who?.Session, who?.Exe, why ?? who?.Check);
             if (s.IsConnected) await Ipc.WriteLineAsync(s, reply, cts.Token);
         }
@@ -191,6 +192,7 @@ public sealed class PipeServer(ILogger<PipeServer> log, EngineHost engine, Tools
                 st["ok"] = true;
                 st["serviceVersion"] = typeof(PipeServer).Assembly.GetName().Version?.ToString(3);
                 st["tools"] = tools.State();
+                st["remote"] = remote.Brief();
                 return st;
             case "sync":
                 if (!Allow(who, "sync", TimeSpan.FromSeconds(10))) return Fail("Please wait a few seconds before trying again.");
@@ -213,6 +215,17 @@ public sealed class PipeServer(ILogger<PipeServer> log, EngineHost engine, Tools
                 var (servers, token) = ReadSetup(line);
                 var (sok, smsg) = engine.Configure(servers, token, who.Name);
                 return new JsonObject { ["ok"] = sok, ["message"] = smsg };
+            case "rc":
+                // a remote support order from the inventory, passed on by the agent (SYSTEM); checked again in RemoteHost
+                if (!RemoteHost.IsSystem(who)) return Fail("not allowed");
+                return remote.Order(ReadString(line, "d", 8000), ReadString(line, "s", 64));
+            case "rc-answer":
+                return remote.Answer(who, ReadString(line, "sid", 32), ReadString(line, "allow", 5) == "yes");
+            case "rc-stop":
+                return remote.StopByPerson(who, ReadString(line, "sid", 32));
+            case "rc-chat":
+                if (!Allow(who, "rc-chat", TimeSpan.FromMilliseconds(300))) return Fail("Please wait a moment before sending again.");
+                return remote.Chat(who, ReadString(line, "sid", 32), ReadString(line, "text", 2000));
             default:
                 return Fail("unknown command");
         }

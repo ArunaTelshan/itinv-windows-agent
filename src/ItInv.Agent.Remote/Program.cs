@@ -1,0 +1,315 @@
+// IT Inventory Agent: the remote support helper.
+// The service starts it as SYSTEM in the console session for ONE session, after it has checked the inventory's signed
+// order and (in "Ask the person" mode) the person said yes. It has no window. Its settings (the relay address and the
+// session's one-time device secret) come on stdin, never on the command line; it ends when the service closes stdin,
+// the technician leaves, or the time is up.
+//
+// stdin, from the service (one JSON object per line): first the settings
+//   {"url":"wss://.../agent/ws/rc/<sid>/d","token":"..","wait":true,"status":"..","minutes":60,"refuse":".."}
+// then {"t":"go"} (may stream now), {"t":"status","text"}, {"t":"chat","text"} (the person's reply),
+//      {"t":"screen","locked":bool}, {"t":"bye","why"}
+// stdout, to the service: {"t":"ready"}, {"t":"viewer"} (the technician's browser joined), {"t":"chat","text"} (from IT),
+//      {"t":"log","text"}, {"t":"end","why"}
+using System.Collections.Concurrent;
+using System.Text;
+using System.Text.Json.Nodes;
+
+namespace ItInv.Agent.Remote;
+
+internal static class Program
+{
+    private static readonly object OutLock = new();
+    private static Stream? _stdout;
+
+    private static int Main()
+    {
+        Native.SetProcessDpiAwarenessContext(Native.DpiPerMonitorV2);   // physical pixels everywhere
+        _stdout = Console.OpenStandardOutput();
+        var stdin = new StreamReader(Console.OpenStandardInput(), new UTF8Encoding(false), false, 4096);
+        string? first;
+        try { first = stdin.ReadLine(); } catch (IOException) { return 2; }
+        var settings = Settings.Parse(first);
+        if (settings is null) { Out(new JsonObject { ["t"] = "end", ["why"] = "bad settings" }); return 2; }
+        return new Session(settings).Run(stdin);
+    }
+
+    /// <summary>One line to the service.</summary>
+    public static void Out(JsonObject o)
+    {
+        var bytes = Encoding.UTF8.GetBytes(o.ToJsonString() + "\n");
+        lock (OutLock)
+        {
+            try { _stdout?.Write(bytes); _stdout?.Flush(); }
+            catch (IOException) { }
+        }
+    }
+
+    public static void Log(string text) => Out(new JsonObject { ["t"] = "log", ["text"] = text });
+
+    public static JsonObject? Parse(string? line)
+    {
+        if (line is null || line.Length > 70000) return null;
+        try { return JsonNode.Parse(line) as JsonObject; }
+        catch (System.Text.Json.JsonException) { return null; }
+    }
+
+    public static string Str(JsonObject m, string k, int max = 2000)
+    {
+        var s = m[k] is JsonValue v && v.TryGetValue(out string? x) ? x : "";
+        return s.Length > max ? s[..max] : s;
+    }
+}
+
+internal sealed record Settings(Uri Url, string Token, bool Wait, string Status, int Minutes, string Refuse)
+{
+    public static Settings? Parse(string? line)
+    {
+        var o = Program.Parse(line);
+        if (o is null) return null;
+        string url = Program.Str(o, "url", 500), token = Program.Str(o, "token", 200);
+        if (!Uri.TryCreate(url, UriKind.Absolute, out var u) || (u.Scheme != "wss" && u.Scheme != "ws") || token.Length < 16) return null;
+        int minutes = o["minutes"] is JsonValue mv && mv.TryGetValue(out int mi) ? Math.Clamp(mi, 1, 240) : 60;
+        bool wait = o["wait"] is JsonValue wv && wv.TryGetValue(out bool w) && w;
+        return new Settings(u, token, wait, Program.Str(o, "status", 300), minutes, Program.Str(o, "refuse", 300));
+    }
+}
+
+/// <summary>One remote support session: the relay link, the capture thread and the service's instructions.</summary>
+internal sealed class Session(Settings s)
+{
+    private readonly ConcurrentQueue<JsonObject> _input = new();
+    private readonly ManualResetEventSlim _done = new();
+    private readonly object _paceLock = new();
+    private readonly Queue<(uint Seq, int Bytes)> _inflight = new();
+    private int _inflightBytes;
+    private long _lastSend;
+    private readonly Link _link = new();
+    private string? _why;
+    private bool _tellViewer = true;
+    private volatile bool _go, _viewer, _full;
+    private volatile int _monitor;
+    private volatile string _status = "";
+
+    public int Run(TextReader stdin)
+    {
+        try { _link.ConnectAsync(s.Url, s.Token, TimeSpan.FromSeconds(20)).GetAwaiter().GetResult(); }
+        catch (Exception e)
+        {
+            Program.Out(new JsonObject { ["t"] = "end", ["why"] = "could not reach the relay (" + e.GetType().Name + ")" });
+            return 3;
+        }
+        if (s.Refuse.Length > 0)
+        {
+            _link.SendText(new JsonObject { ["t"] = "bye", ["why"] = s.Refuse }.ToJsonString());
+            _link.CloseAsync().Wait(5000);
+            Program.Out(new JsonObject { ["t"] = "end", ["why"] = s.Refuse });
+            return 0;
+        }
+        Program.Out(new JsonObject { ["t"] = "ready" });
+        _status = s.Status;
+        _go = !s.Wait;
+        new Thread(() => StdinLoop(stdin)) { IsBackground = true, Name = "stdin" }.Start();
+        var capture = new Thread(CaptureLoop) { IsBackground = true, Name = "capture" };
+        capture.Start();
+        _ = _link.ReceiveAsync(OnText).ContinueWith(t => End(t.Result, false), TaskScheduler.Default);
+        if (!_done.Wait(TimeSpan.FromMinutes(s.Minutes))) End("the time for this session is up");
+        capture.Join(3000);
+        if (_tellViewer) _link.SendText(new JsonObject { ["t"] = "bye", ["why"] = _why }.ToJsonString());
+        _link.CloseAsync().Wait(5000);
+        Program.Out(new JsonObject { ["t"] = "end", ["why"] = _why });
+        return 0;
+    }
+
+    private void End(string why, bool tellViewer = true)
+    {
+        lock (_done)
+        {
+            if (_done.IsSet) return;
+            _why = why; _tellViewer = tellViewer;
+            _done.Set();
+        }
+    }
+
+    private void Send(JsonObject o) => _link.SendText(o.ToJsonString());
+
+    private void StdinLoop(TextReader stdin)
+    {
+        try
+        {
+            string? line;
+            while ((line = stdin.ReadLine()) is not null)
+            {
+                var m = Program.Parse(line);
+                if (m is null) continue;
+                switch (Program.Str(m, "t"))
+                {
+                    case "go":
+                        _go = true; _full = true;
+                        break;
+                    case "status":
+                        _status = Program.Str(m, "text", 300);
+                        Send(new JsonObject { ["t"] = "status", ["text"] = _status });
+                        break;
+                    case "chat":
+                        Send(new JsonObject { ["t"] = "chat", ["from"] = "pc", ["text"] = Program.Str(m, "text") });
+                        break;
+                    case "screen":
+                        Send(new JsonObject { ["t"] = "screen", ["locked"] = m["locked"] is JsonValue v && v.TryGetValue(out bool b) && b });
+                        break;
+                    case "bye":
+                        End(Program.Str(m, "why", 300));
+                        return;
+                }
+            }
+        }
+        catch (IOException) { }
+        End("the service ended the session");
+    }
+
+    /// <summary>A text message from the technician's browser, or from the relay.</summary>
+    private void OnText(string text)
+    {
+        var m = Program.Parse(text);
+        if (m is null) return;
+        string t = Program.Str(m, "t");
+        switch (t)
+        {
+            case "live":
+                if (_viewer) return;
+                _viewer = true; _full = true;
+                Program.Out(new JsonObject { ["t"] = "viewer" });
+                if (!_go && _status.Length > 0) Send(new JsonObject { ["t"] = "status", ["text"] = _status });
+                return;
+            case "stop":
+            case "ended":
+                End("the technician left", false);
+                return;
+            case "bye":
+                End("the technician ended the session", false);
+                return;
+            case "ack":
+                if (m["n"] is JsonValue nv && nv.TryGetValue(out long n)) Ack(n);
+                return;
+            case "ping":
+                // the viewer's connection-quality indicator measures the round trip with these
+                if (m["n"] is JsonValue pv && pv.TryGetValue(out long pn)) Send(new JsonObject { ["t"] = "pong", ["n"] = pn });
+                return;
+            case "full":
+                _full = true;
+                return;
+            case "mon":
+                if (m["i"] is JsonValue iv && iv.TryGetValue(out int i)) _monitor = Math.Clamp(i, 0, 15);
+                return;
+            case "chat":
+                var said = Program.Str(m, "text").Trim();
+                if (said.Length > 0) Program.Out(new JsonObject { ["t"] = "chat", ["text"] = said });
+                return;
+            case "m": case "b": case "w": case "k": case "sas":
+                if (_go && _input.Count < 1000) _input.Enqueue(m);
+                return;
+        }
+    }
+
+    private void Ack(long n)
+    {
+        lock (_paceLock)
+            while (_inflight.Count > 0 && _inflight.Peek().Seq <= n) _inflightBytes -= _inflight.Dequeue().Bytes;
+    }
+
+    /// <summary>At most 2 updates or 512 KB on the way, and 20 a second: the screen never queues up behind a slow link.</summary>
+    private bool CanSend(long now)
+    {
+        lock (_paceLock)
+        {
+            if (_inflight.Count > 0 && now - _lastSend > 5000) { _inflight.Clear(); _inflightBytes = 0; }   // acks lost: start over
+            return _inflight.Count < 2 && _inflightBytes < 512 * 1024 && now - _lastSend >= 50;
+        }
+    }
+
+    private void Sent(uint seq, int bytes, long now)
+    {
+        lock (_paceLock) { _inflight.Enqueue((seq, bytes)); _inflightBytes += bytes; _lastSend = now; }
+    }
+
+    private void CaptureLoop()
+    {
+        using var cap = new Capture();
+        var enc = new Encoder();
+        nint desk = 0;
+        string deskName = "";
+        long nextDesk = 0, nextErr = 0;
+        int mon = -1;
+        try
+        {
+            while (!_done.IsSet)
+            {
+                if (!(_go && _viewer)) { _input.Clear(); Thread.Sleep(50); continue; }
+                long now = Environment.TickCount64;
+
+                // follow the screen Windows is showing: normal desktop, lock / sign-in screen, UAC
+                if (now >= nextDesk || !cap.IsOpen)
+                {
+                    nextDesk = now + 250;
+                    nint d = Native.InputDesktop(out string name);
+                    if (d != 0 && name != deskName && Native.SetThreadDesktop(d) != 0)
+                    {
+                        if (desk != 0) Native.CloseDesktop(desk);
+                        desk = d; deskName = name;
+                        cap.Close();
+                        Send(new JsonObject { ["t"] = "desk", ["name"] = name });
+                    }
+                    else if (d != 0) Native.CloseDesktop(d);
+                }
+
+                int want = _monitor;
+                if (want != mon) { mon = want; cap.Close(); }
+                if (!cap.IsOpen)
+                {
+                    if (!cap.Open(mon))
+                    {
+                        if (mon != 0 && cap.LastError.StartsWith("no monitor", StringComparison.Ordinal)) { _monitor = 0; continue; }
+                        if (now >= nextErr) { Program.Log("capture: " + cap.LastError); nextErr = now + 10000; }
+                        Thread.Sleep(200);
+                        continue;
+                    }
+                    if (enc.Width != cap.Width || enc.Height != cap.Height) { enc.Init(cap.Width, cap.Height); _full = true; }
+                    var mons = new JsonArray();
+                    foreach (var x in Capture.Monitors())
+                        mons.Add(new JsonObject { ["i"] = x.Index, ["w"] = x.Width, ["h"] = x.Height, ["primary"] = x.Left == 0 && x.Top == 0 });
+                    Send(new JsonObject { ["t"] = "hello", ["w"] = cap.Width, ["h"] = cap.Height, ["mon"] = mon, ["mons"] = mons, ["desk"] = deskName });
+                }
+                if (_full)
+                {
+                    _full = false;
+                    enc.Reset();
+                    lock (_paceLock) { _inflight.Clear(); _inflightBytes = 0; }
+                    _link.SendBinary(enc.ResetMessage());
+                }
+
+                while (_input.TryDequeue(out var m))
+                {
+                    if (Program.Str(m, "t") == "sas") Input.SecureAttention();
+                    else Input.Apply(m, cap);
+                }
+
+                if (cap.Next(16, enc) < 0) { cap.Close(); continue; }
+                var shape = enc.TakeShape();
+                if (shape is not null) _link.SendBinary(shape);
+                if (enc.HasWork && CanSend(now))
+                {
+                    var frame = enc.Build(out uint seq);
+                    if (frame is not null) { Sent(seq, frame.Length, now); _link.SendBinary(frame); }
+                }
+            }
+        }
+        catch (Exception e)
+        {
+            Program.Log("capture stopped: " + e.GetType().Name + ": " + e.Message);
+            End("the screen could not be captured");
+        }
+        finally
+        {
+            try { Input.ReleaseAll(); } catch (Exception) { }
+        }
+    }
+}

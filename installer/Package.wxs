@@ -32,6 +32,7 @@
       <Directory Id="INSTALLFOLDER" Name="IT Inventory Agent">
         <Directory Id="ENGINEDIR" Name="engine" />
         <Directory Id="APPDIR" Name="app" />
+        <Directory Id="REMOTEDIR" Name="remote" />
       </Directory>
     </StandardDirectory>
 
@@ -56,6 +57,11 @@
     <!-- the desktop app for the person at the PC (WinUI 3, self-contained) -->
     <ComponentGroup Id="AppFiles" Directory="APPDIR">
       <Files Include="$(var.AppDir)\**" />
+    </ComponentGroup>
+
+    <!-- the remote support helper (started by the service, one session at a time; nothing runs it otherwise) -->
+    <ComponentGroup Id="RemoteFiles" Directory="REMOTEDIR">
+      <Files Include="$(var.RemoteDir)\**" />
     </ComponentGroup>
 
     <!-- its icon in the notification area for everyone who signs in (the inventory can turn the icon off) -->
@@ -99,6 +105,7 @@
       <ComponentGroupRef Id="EngineFiles" />
       <ComponentRef Id="SetupValues" />
       <ComponentGroupRef Id="AppFiles" />
+      <ComponentGroupRef Id="RemoteFiles" />
       <ComponentRef Id="RunAtSignIn" />
       <ComponentRef Id="StartMenu" />
     </Feature>
