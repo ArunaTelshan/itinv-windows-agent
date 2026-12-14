@@ -122,6 +122,9 @@ public sealed class RemoteUi
             p.IsMaximizable = false;
             p.IsMinimizable = false;
             p.SetBorderAndTitleBar(true, false);
+            // Windows keeps windows at least ~140 px wide unless told otherwise: the folded chat tab is 40 px
+            p.PreferredMinimumWidth = 32;
+            p.PreferredMinimumHeight = 32;
         }
         ap.IsShownInSwitchers = false;
         try { ap.SetIcon(System.IO.Path.Combine(AppContext.BaseDirectory, "Assets", "app.ico")); } catch (Exception) { }
@@ -164,11 +167,11 @@ public sealed class RemoteUi
         var wa = DisplayArea.GetFromWindowId(ap.Id, DisplayAreaFallback.Nearest).WorkArea;
         double sc = ScaleOf(w);   // the scaling of the screen it is on now (the person may have dragged it to another)
         int pw = (int)(width * sc), ph = (int)(height * sc);
-        int x = keepRight ? ap.Position.X + ap.Size.Width - pw : ap.Position.X + (ap.Size.Width - pw) / 2;
+        // the right edge (chat) or the middle (bar) stays where it is, but never past the edge of this screen
+        int edge = Math.Min(ap.Position.X + ap.Size.Width, wa.X + wa.Width);
+        int x = keepRight ? edge - pw : ap.Position.X + (ap.Size.Width - pw) / 2;
         int y = keepRight ? ap.Position.Y + (ap.Size.Height - ph) / 2 : ap.Position.Y;
-        x = Math.Clamp(x, wa.X, Math.Max(wa.X, wa.X + wa.Width - pw));
-        y = Math.Clamp(y, wa.Y, Math.Max(wa.Y, wa.Y + wa.Height - ph));
-        ap.MoveAndResize(new Windows.Graphics.RectInt32(x, y, pw, ph));
+        SetBounds(w, x, y, pw, ph, wa, keepRight);
     }
 
     private static Brush B(string key, Windows.UI.Color fallback) =>
@@ -206,9 +209,33 @@ public sealed class RemoteUi
             "top" => wa.Y + (int)(6 * sc),
             _ => wa.Y + (wa.Height - ph) / 2,
         };
-        x = Math.Clamp(x, wa.X, Math.Max(wa.X, wa.X + wa.Width - pw));
-        y = Math.Clamp(y, wa.Y, Math.Max(wa.Y, wa.Y + wa.Height - ph));
-        w.AppWindow.MoveAndResize(new Windows.Graphics.RectInt32(x, y, pw, ph));
+        SetBounds(w, x, y, pw, ph, wa, keepRight: where == "right");
+    }
+
+    /// <summary>
+    /// Size and place a window inside one screen's work area, then check the size Windows really gave it (it can
+    /// refuse a size, or rescale for another screen) and place it again by that size, so it never hangs over the
+    /// edge onto the next screen. keepRight: it lines up with where its right edge was meant to be.
+    /// </summary>
+    private static void SetBounds(Window w, int x, int y, int pw, int ph, Windows.Graphics.RectInt32 wa, bool keepRight)
+    {
+        var ap = w.AppWindow;
+        int right = x + pw;
+        ap.MoveAndResize(Fit(x, y, pw, ph, wa));
+        var got = ap.Size;
+        if (got.Width == pw && got.Height == ph) return;
+        int nx = keepRight ? right - got.Width : x;
+        int ny = y + (ph - got.Height) / 2;
+        var fit = Fit(nx, ny, got.Width, got.Height, wa);
+        ap.Move(new Windows.Graphics.PointInt32(fit.X, fit.Y));
+    }
+
+    private static Windows.Graphics.RectInt32 Fit(int x, int y, int pw, int ph, Windows.Graphics.RectInt32 wa)
+    {
+        pw = Math.Min(pw, wa.Width); ph = Math.Min(ph, wa.Height);
+        x = Math.Clamp(x, wa.X, wa.X + wa.Width - pw);
+        y = Math.Clamp(y, wa.Y, wa.Y + wa.Height - ph);
+        return new Windows.Graphics.RectInt32(x, y, pw, ph);
     }
 
     private void ShowAsk()
