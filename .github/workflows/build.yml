@@ -6,7 +6,7 @@ on:
   push:
     branches: [main]
     tags: ["v*.*.*"]
-    paths: ["src/**", "installer/**", "engine/**", ".github/workflows/build.yml"]
+    paths: ["src/**", "installer/**", "engine/**", "native/**", ".github/workflows/build.yml"]
   workflow_dispatch:
 
 permissions:
@@ -15,7 +15,7 @@ permissions:
 jobs:
   build:
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:
@@ -48,11 +48,30 @@ jobs:
         shell: pwsh
         run: dotnet publish src/ItInv.Agent.Service -c Release -r win-${{ matrix.arch }} -p:Version=$env:VERSION -p:DebugType=none -o out/service
 
+      - name: Direct connection libraries (kept from an earlier build)
+        id: native
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: native/vcpkg_installed
+          key: native-${{ matrix.arch }}-${{ hashFiles('native/**/*.json', 'native/**/*.cmake') }}
+
+      - name: Build the direct connection libraries (libdatachannel, from pinned sources)
+        if: steps.native.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install --triplet ${{ matrix.arch }}-itinv --x-manifest-root=native --x-install-root=native/vcpkg_installed --clean-after-build
+          if ($LASTEXITCODE) { Get-ChildItem "$env:VCPKG_INSTALLATION_ROOT\buildtrees\*\*err.log" -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName; Get-Content $_ -Tail 20 }; throw 'vcpkg failed' }
+
       - name: Publish the remote support helper (Native AOT)
         shell: pwsh
         run: |
-          dotnet publish src/ItInv.Agent.Remote -c Release -r win-${{ matrix.arch }} -p:Version=$env:VERSION -p:DebugType=none -o out/remote
+          $native = "$PWD\native\vcpkg_installed\${{ matrix.arch }}-itinv"
+          if (-not (Get-ChildItem "$native\lib\*datachannel*.lib")) { throw 'no direct connection library' }
+          dotnet publish src/ItInv.Agent.Remote -c Release -r win-${{ matrix.arch }} -p:Version=$env:VERSION -p:DebugType=none -p:RtcLibDir="$native\lib" -o out/remote
           if (-not (Test-Path out/remote/ItInv.Agent.Remote.exe)) { throw 'no remote helper exe' }
+          # the licences of what is linked into it
+          Get-ChildItem "$native\share\*\copyright" | Where-Object { $_.Directory.Name -notlike 'vcpkg*' } | ForEach-Object { "==== $($_.Directory.Name) ====`r`n"; Get-Content $_ -Raw; "`r`n" } | Out-File out/remote/THIRD-PARTY-NOTICES.txt -Encoding utf8
+          "Source code of the MPL-2.0 libraries, unmodified except for vcpkg's build patches: https://github.com/paullouisageneau/libdatachannel and https://github.com/paullouisageneau/libjuice (versions: native/ in https://github.com/${{ github.repository }})" | Out-File out/remote/THIRD-PARTY-NOTICES.txt -Append -Encoding utf8
 
       - name: Publish the desktop app (WinUI 3, unpackaged, self-contained, Native AOT)
         shell: pwsh

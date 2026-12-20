@@ -1,0 +1,8 @@
+{
+  "name": "itinv-agent-native",
+  "version": "1.0.0",
+  "description": "Libraries linked into the remote support helper (direct connections to the technician's browser).",
+  "dependencies": [
+    { "name": "libdatachannel", "default-features": false }
+  ]
+}

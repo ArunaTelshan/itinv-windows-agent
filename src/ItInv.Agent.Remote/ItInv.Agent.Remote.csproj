@@ -20,4 +20,13 @@
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
   </PropertyGroup>
 
+  <!-- Direct connections to the technician's browser: libdatachannel and what it needs, linked into the exe (no DLLs
+       to plant next to it). RtcLibDir: the folder with the static libraries built from native/ by vcpkg. Without it
+       the helper builds too and uses the relay only. -->
+  <ItemGroup Condition="'$(RtcLibDir)' != ''">
+    <DirectPInvoke Include="datachannel" />
+    <NativeLibrary Include="$(RtcLibDir)\*.lib" />
+    <LinkerArg Include="ws2_32.lib iphlpapi.lib crypt32.lib bcrypt.lib advapi32.lib user32.lib" />
+  </ItemGroup>
+
 </Project>

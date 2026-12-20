@@ -107,7 +107,11 @@ internal sealed class Session(Settings s)
     private int _goodRuns;
     private int _inflightBytes;
     private long _lastSend;
-    private readonly Link _link = new();
+    private readonly Link _link = new();      // the relay: always connected; chat and the session's end use it
+    private Direct? _direct;                  // straight to the technician's browser, when the networks allow it
+    private bool _onDirect;                   // the picture goes there now (capture thread only)
+    private readonly object _inLock = new();
+    private List<string>? _early = [];        // input that came by the direct link before the relay's last input did
     private string? _why;
     private bool _tellViewer = true;
     private volatile bool _go, _viewer, _full;
@@ -190,14 +194,49 @@ internal sealed class Session(Settings s)
         End("the service ended the session");
     }
 
+    /// <summary>
+    /// A message over the direct link: input, confirmations and view settings, as over the relay. Held back until the
+    /// relay has delivered everything sent before the switch ("rtc-in"), so a key or button never goes up before down.
+    /// </summary>
+    private void OnDirectText(string text)
+    {
+        lock (_inLock)
+        {
+            if (_early is not null) { if (_early.Count < 1000) _early.Add(text); return; }
+            OnText(text, true);
+        }
+    }
+
+    private void OnText(string text) => OnText(text, false);
+
     /// <summary>A text message from the technician's browser, or from the relay.</summary>
-    private void OnText(string text)
+    private void OnText(string text, bool direct)
     {
         var m = Program.Parse(text);
         if (m is null) return;
         string t = Program.Str(m, "t");
+        if (direct && t is not ("ack" or "ping" or "full" or "q" or "mon" or "fx" or "m" or "b" or "w" or "k" or "sas")) return;
         switch (t)
         {
+            case "rtc-offer":
+                // only after the person said yes (or the PC needs no yes): it shows this PC's addresses to the other side
+                if (!_go || _direct is not null) return;
+                _direct = Direct.Accept(Program.Str(m, "sdp", 60000), m["ice"] as JsonArray, Send, OnDirectText);
+                return;
+            case "rtc-ice":
+                _direct?.AddCandidate(Program.Str(m, "cand", 1001), Program.Str(m, "mid", 65));
+                return;
+            case "rtc-in":
+                lock (_inLock)
+                {
+                    if (_early is not { } held) return;
+                    _early = null;
+                    foreach (var x in held) OnText(x, true);
+                }
+                return;
+            case "rtc-lost":
+                _direct?.Close();
+                return;
             case "live":
                 if (_viewer) return;
                 _viewer = true; _full = true;
@@ -216,7 +255,11 @@ internal sealed class Session(Settings s)
                 return;
             case "ping":
                 // the viewer's connection-quality indicator measures the round trip with these
-                if (m["n"] is JsonValue pv && pv.TryGetValue(out long pn)) Send(new JsonObject { ["t"] = "pong", ["n"] = pn });
+                if (m["n"] is JsonValue pv && pv.TryGetValue(out long pn))
+                {
+                    var pong = new JsonObject { ["t"] = "pong", ["n"] = pn };
+                    if (!direct || _direct?.SendText(pong.ToJsonString()) != true) Send(pong);   // back the way it came
+                }
                 return;
             case "full":
                 _full = true;
@@ -325,6 +368,32 @@ internal sealed class Session(Settings s)
         lock (_paceLock) { _inflightBytes += bytes; _inflight.Enqueue((seq, bytes, now, _inflightBytes <= 32 * 1024)); _lastSend = now; }
     }
 
+    /// <summary>A part of the picture, over the link in use. Both ends see every one of them, in order.</summary>
+    private void Picture(byte[] data)
+    {
+        if (_onDirect) _direct!.SendBinary(data);   // failed: FollowLink goes back to the relay with the whole screen
+        else _link.SendBinary(data);
+    }
+
+    /// <summary>To the direct link once it is up, and back to the relay when it is gone.</summary>
+    private void FollowLink()
+    {
+        bool up = _direct?.IsOpen == true;
+        if (up == _onDirect) return;
+        _onDirect = up;
+        // in order behind the last picture sent over the relay: from here the viewer takes the direct link's
+        Send(new JsonObject { ["t"] = up ? "rtc-on" : "rtc-off" });
+        if (!up)
+        {
+            Program.Log("direct connection: gone, back over the relay");
+            _direct!.Close();
+            Input.ReleaseAll();      // a key's "up" may have been lost with it
+            _full = true;
+        }
+        lock (_paceLock) { _ackMs = _baseMs = _minNow = -1; _minAt = 0; _needRuns = 2; }   // another distance
+        _goodRuns = 0;
+    }
+
     private void CaptureLoop()
     {
         using var cap = new Capture();
@@ -339,6 +408,7 @@ internal sealed class Session(Settings s)
             {
                 if (!(_go && _viewer)) { _input.Clear(); Thread.Sleep(50); continue; }
                 long now = Clock.Ms;
+                FollowLink();
 
                 // follow the screen Windows is showing: normal desktop, lock / sign-in screen, UAC
                 if (now >= nextDesk || !cap.IsOpen)
@@ -370,7 +440,7 @@ internal sealed class Session(Settings s)
                     var mons = new JsonArray();
                     foreach (var x in Capture.Monitors())
                         mons.Add((JsonNode)new JsonObject { ["i"] = x.Index, ["w"] = x.Width, ["h"] = x.Height, ["primary"] = x.Left == 0 && x.Top == 0 });
-                    Send(new JsonObject { ["t"] = "hello", ["w"] = cap.Width, ["h"] = cap.Height, ["mon"] = mon, ["mons"] = mons, ["desk"] = deskName });
+                    Send(new JsonObject { ["t"] = "hello", ["w"] = cap.Width, ["h"] = cap.Height, ["mon"] = mon, ["mons"] = mons, ["desk"] = deskName, ["rtc"] = true });
                     TellQuality();
                     if (_evalAt == 0) _evalAt = now + 3000;
                 }
@@ -379,7 +449,7 @@ internal sealed class Session(Settings s)
                     _full = false;
                     enc.Reset();
                     lock (_paceLock) { _inflight.Clear(); _inflightBytes = 0; }
-                    _link.SendBinary(enc.ResetMessage());
+                    Picture(enc.ResetMessage());
                 }
 
                 while (_input.TryDequeue(out var m))
@@ -393,13 +463,13 @@ internal sealed class Session(Settings s)
                 if (cap.Next(now - lastInput < 2000 ? 5u : 16u, enc) < 0) { cap.Close(); continue; }
                 now = Clock.Ms;
                 var shape = enc.TakeShape();
-                if (shape is not null) _link.SendBinary(shape);
+                if (shape is not null) Picture(shape);
                 enc.Mask = LevelMask[_level];
                 bool work = enc.HasWork;
                 if (work && CanSend(now))
                 {
                     var frame = enc.Build(out uint seq);
-                    if (frame is not null) { Sent(seq, frame.Length, now); _link.SendBinary(frame); }
+                    if (frame is not null) { Sent(seq, frame.Length, now); Picture(frame); }
                 }
                 else if (work && _lastLoop > 0 && LinkBusy()) _waitMs += now - _lastLoop;   // changes waiting for the link
                 _lastLoop = now;
