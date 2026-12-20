@@ -75,24 +75,34 @@ internal sealed record Settings(Uri Url, string Token, bool Wait, string Status,
 }
 
 /// <summary>One remote support session: the relay link, the capture thread and the service's instructions.</summary>
+/// <summary>Milliseconds, exact (Environment.TickCount64 only moves every ~16 ms).</summary>
+internal static class Clock
+{
+    public static long Ms => System.Diagnostics.Stopwatch.GetTimestamp() * 1000 / System.Diagnostics.Stopwatch.Frequency;
+}
+
 internal sealed class Session(Settings s)
 {
     private readonly ConcurrentQueue<JsonObject> _input = new();
     private readonly ManualResetEventSlim _done = new();
     private readonly object _paceLock = new();
-    private readonly Queue<(uint Seq, int Bytes, long At)> _inflight = new();
+    private readonly Queue<(uint Seq, int Bytes, long At, bool Sample)> _inflight = new();
 
     // Quality, as the technician chose it in the viewer: "auto" (default), "best", "balanced" or "fast". The level in
-    // use: 0 Best quality (24-bit colour, up to 20 updates/s), 1 Balanced (15-bit, 15/s), 2 Fastest (12-bit, 10/s).
-    // Auto starts Balanced and moves by what the link does: how long small updates take to be acknowledged, and how
-    // often the screen had changes that had to wait for the link.
+    // use: 0 Best quality (24-bit colour, up to 25 updates/s), 1 Balanced (15-bit, 20/s), 2 Fastest (12-bit, 10/s).
+    // Auto starts Balanced and moves by what the link does: how much longer than its best small updates take to be
+    // acknowledged (a far-away server alone is no reason for a worse picture), and how often changes had to wait.
     private static readonly byte[] LevelMask = [0xFF, 0xF8, 0xF0];
-    private static readonly int[] LevelGap = [50, 66, 100];
+    private static readonly int[] LevelGap = [40, 50, 100];
     private static readonly int[] LevelBytes = [512 * 1024, 256 * 1024, 128 * 1024];
     private static readonly string[] LevelName = ["best", "balanced", "fast"];
     private volatile string _quality = "auto";
     private volatile int _level = 1;
-    private double _ackMs = -1;
+    private double _ackMs = -1;         // small updates' time to be acknowledged, smoothed
+    private double _baseMs = -1;        // the best of it lately: the distance alone, without anything queued up
+    private double _minNow = -1;        // the best in the current 30 s
+    private long _minAt;
+    private int _needRuns = 2;          // good runs before a step up (more after each step down, so it does not swing)
     private long _waitMs, _evalAt, _lastLoop;
     private int _goodRuns;
     private int _inflightBytes;
@@ -237,14 +247,22 @@ internal sealed class Session(Settings s)
 
     private void Ack(long n)
     {
-        long now = Environment.TickCount64;
+        long now = Clock.Ms;
         lock (_paceLock)
             while (_inflight.Count > 0 && _inflight.Peek().Seq <= n)
             {
                 var x = _inflight.Dequeue();
                 _inflightBytes -= x.Bytes;
-                // the link's delay, from small updates (a big one also measures its own transfer time)
-                if (x.Bytes <= 32 * 1024) _ackMs = _ackMs < 0 ? now - x.At : _ackMs * 0.7 + (now - x.At) * 0.3;
+                if (!x.Sample) continue;
+                double ms = now - x.At;
+                _ackMs = _ackMs < 0 ? ms : _ackMs * 0.7 + ms * 0.3;
+                if (_baseMs < 0 || ms < _baseMs) _baseMs = ms;
+                if (_minNow < 0 || ms < _minNow) _minNow = ms;
+                if (now - _minAt >= 30000)   // a new best every 30 s, so a link that got slower for good is followed
+                {
+                    if (_minAt > 0) _baseMs = _minNow;
+                    _minNow = ms; _minAt = now;
+                }
             }
     }
 
@@ -260,34 +278,51 @@ internal sealed class Session(Settings s)
 
     private void TellQuality() => Send(new JsonObject { ["t"] = "quality", ["mode"] = _quality, ["level"] = LevelName[_level] });
 
-    /// <summary>Auto: every 3 s, a step down when the link is slow, a step up after 6 s of a quick one.</summary>
+    /// <summary>Auto: every 3 s, a step down when the link cannot keep up, a step up after a while of one that can.</summary>
     private void AutoQuality(long now)
     {
         if (_quality != "auto" || now < _evalAt) return;
         long span = now - (_evalAt - 3000);
         double waited = span > 0 ? (double)_waitMs / span : 0;
         _evalAt = now + 3000; _waitMs = 0;
-        double ack = _ackMs;
-        if (ack > 450 || waited > 0.6) { _goodRuns = 0; if (_level < 2) SetLevel(_level + 1); }
-        else if (ack >= 0 && ack < 180 && waited < 0.2) { if (++_goodRuns >= 2 && _level > 0) { _goodRuns = 0; SetLevel(_level - 1); } }
+        double ack, extra;
+        lock (_paceLock) { ack = _ackMs; extra = _ackMs - _baseMs; }   // extra: waiting on the way, beyond the distance
+        if (ack > 1200 || extra > 250 || waited > 0.6)
+        {
+            _goodRuns = 0;
+            if (_level < 2) { _needRuns = Math.Min(_needRuns * 2, 20); SetLevel(_level + 1); }
+        }
+        else if (ack >= 0 && extra < 100 && waited < 0.2) { if (++_goodRuns >= _needRuns && _level > 0) { _goodRuns = 0; SetLevel(_level - 1); } }
         else _goodRuns = 0;
     }
 
-    /// <summary>At most 2 updates or 512 KB on the way, and 20 a second: the screen never queues up behind a slow link.</summary>
+    /// <summary>
+    /// How many updates may be on the way: enough to fill the distance (a link of 250 ms with only 2 on the way shows
+    /// 8 a second, however fast it is), but back to 2 as soon as they start to queue up. Under _paceLock.
+    /// </summary>
+    private int Window()
+    {
+        if (_baseMs < 0) return 3;
+        if (_ackMs - _baseMs > 250) return 2;
+        return Math.Clamp((int)Math.Ceiling(_baseMs / LevelGap[_level]) + 2, 3, 12);
+    }
+
+    /// <summary>A few updates (Window) or LevelBytes on the way, and so many a second: the screen never queues up behind a slow link.</summary>
     private bool CanSend(long now)
     {
         lock (_paceLock)
         {
             if (_inflight.Count > 0 && now - _lastSend > 5000) { _inflight.Clear(); _inflightBytes = 0; }   // acks lost: start over
-            return _inflight.Count < 2 && _inflightBytes < LevelBytes[_level] && now - _lastSend >= LevelGap[_level];
+            return _inflight.Count < Window() && _inflightBytes < LevelBytes[_level] && now - _lastSend >= LevelGap[_level];
         }
     }
 
-    private bool LinkBusy() { lock (_paceLock) return _inflight.Count >= 2 || _inflightBytes >= LevelBytes[_level]; }
+    private bool LinkBusy() { lock (_paceLock) return _inflight.Count >= Window() || _inflightBytes >= LevelBytes[_level]; }
 
     private void Sent(uint seq, int bytes, long now)
     {
-        lock (_paceLock) { _inflight.Enqueue((seq, bytes, now)); _inflightBytes += bytes; _lastSend = now; }
+        // the link's delay is measured on small updates with nothing big in front of them
+        lock (_paceLock) { _inflightBytes += bytes; _inflight.Enqueue((seq, bytes, now, _inflightBytes <= 32 * 1024)); _lastSend = now; }
     }
 
     private void CaptureLoop()
@@ -296,14 +331,14 @@ internal sealed class Session(Settings s)
         var enc = new Encoder();
         nint desk = 0;
         string deskName = "";
-        long nextDesk = 0, nextErr = 0;
+        long nextDesk = 0, nextErr = 0, lastInput = -10000;
         int mon = -1;
         try
         {
             while (!_done.IsSet)
             {
                 if (!(_go && _viewer)) { _input.Clear(); Thread.Sleep(50); continue; }
-                long now = Environment.TickCount64;
+                long now = Clock.Ms;
 
                 // follow the screen Windows is showing: normal desktop, lock / sign-in screen, UAC
                 if (now >= nextDesk || !cap.IsOpen)
@@ -349,11 +384,14 @@ internal sealed class Session(Settings s)
 
                 while (_input.TryDequeue(out var m))
                 {
+                    lastInput = now;
                     if (Program.Str(m, "t") == "sas") Input.SecureAttention();
                     else Input.Apply(m, cap);
                 }
 
-                if (cap.Next(16, enc) < 0) { cap.Close(); continue; }
+                // shorter waits while the technician is typing or pointing: their input is applied between two waits
+                if (cap.Next(now - lastInput < 2000 ? 5u : 16u, enc) < 0) { cap.Close(); continue; }
+                now = Clock.Ms;
                 var shape = enc.TakeShape();
                 if (shape is not null) _link.SendBinary(shape);
                 enc.Mask = LevelMask[_level];
