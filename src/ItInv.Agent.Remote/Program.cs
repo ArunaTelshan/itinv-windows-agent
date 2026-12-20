@@ -94,7 +94,12 @@ internal sealed class Session(Settings s)
     // acknowledged (a far-away server alone is no reason for a worse picture), and how often changes had to wait.
     private static readonly byte[] LevelMask = [0xFF, 0xF8, 0xF0];
     private static readonly int[] LevelGap = [40, 50, 100];
-    private static readonly int[] LevelBytes = [512 * 1024, 256 * 1024, 128 * 1024];
+    // How much may be on the way: it starts here and follows the link (see Ack), up to LevelMax, which also keeps the
+    // data a session uses within bounds when the whole screen moves.
+    private const int StartBytes = 192 * 1024, MinBytes = 48 * 1024;
+    private static readonly int[] LevelMax = [1024 * 1024, 640 * 1024, 384 * 1024];
+    private int _bytesWin = StartBytes;
+    private long _cutAt;
     private static readonly string[] LevelName = ["best", "balanced", "fast"];
     private volatile string _quality = "auto";
     private volatile int _level = 1;
@@ -295,11 +300,16 @@ internal sealed class Session(Settings s)
             while (_inflight.Count > 0 && _inflight.Peek().Seq <= n)
             {
                 var x = _inflight.Dequeue();
+                bool full = _inflightBytes >= _bytesWin * 3 / 4;
                 _inflightBytes -= x.Bytes;
-                if (!x.Sample) continue;
                 double ms = now - x.At;
-                _ackMs = _ackMs < 0 ? ms : _ackMs * 0.7 + ms * 0.3;
                 if (_baseMs < 0 || ms < _baseMs) _baseMs = ms;
+                // more on the way while that adds no real delay, less as soon as it does
+                double queued = ms - _baseMs;
+                if (queued < 150) { if (full) _bytesWin = Math.Min(_bytesWin + x.Bytes / 2, LevelMax[_level]); }
+                else if (queued > 300 && now - _cutAt > ms) { _bytesWin = Math.Max(_bytesWin * 7 / 10, MinBytes); _cutAt = now; }
+                if (!x.Sample) continue;
+                _ackMs = _ackMs < 0 ? ms : _ackMs * 0.7 + ms * 0.3;
                 if (_minNow < 0 || ms < _minNow) _minNow = ms;
                 if (now - _minAt >= 30000)   // a new best every 30 s, so a link that got slower for good is followed
                 {
@@ -329,7 +339,7 @@ internal sealed class Session(Settings s)
         double waited = span > 0 ? (double)_waitMs / span : 0;
         _evalAt = now + 3000; _waitMs = 0;
         double ack, extra;
-        lock (_paceLock) { ack = _ackMs; extra = _ackMs - _baseMs; }   // extra: waiting on the way, beyond the distance
+        lock (_paceLock) { ack = _ackMs; extra = _ackMs < 0 ? 0 : _ackMs - _baseMs; }   // extra: waiting on the way, beyond the distance
         if (ack > 1200 || extra > 250 || waited > 0.6)
         {
             _goodRuns = 0;
@@ -346,21 +356,23 @@ internal sealed class Session(Settings s)
     private int Window()
     {
         if (_baseMs < 0) return 3;
-        if (_ackMs - _baseMs > 250) return 2;
+        if (_ackMs >= 0 && _ackMs - _baseMs > 250) return 2;
         return Math.Clamp((int)Math.Ceiling(_baseMs / LevelGap[_level]) + 2, 3, 12);
     }
 
-    /// <summary>A few updates (Window) or LevelBytes on the way, and so many a second: the screen never queues up behind a slow link.</summary>
+    /// <summary>A few updates (Window), so many bytes (_bytesWin) on the way, and so many a second: the screen never queues up behind a slow link.</summary>
     private bool CanSend(long now)
     {
         lock (_paceLock)
         {
             if (_inflight.Count > 0 && now - _lastSend > 5000) { _inflight.Clear(); _inflightBytes = 0; }   // acks lost: start over
-            return _inflight.Count < Window() && _inflightBytes < LevelBytes[_level] && now - _lastSend >= LevelGap[_level];
+            return !Busy() && now - _lastSend >= LevelGap[_level];
         }
     }
 
-    private bool LinkBusy() { lock (_paceLock) return _inflight.Count >= Window() || _inflightBytes >= LevelBytes[_level]; }
+    private bool Busy() => _inflight.Count > 0 && (_inflight.Count >= Window() || _inflightBytes >= Math.Min(_bytesWin, LevelMax[_level]));
+
+    private bool LinkBusy() { lock (_paceLock) return Busy(); }
 
     private void Sent(uint seq, int bytes, long now)
     {
@@ -390,7 +402,7 @@ internal sealed class Session(Settings s)
             Input.ReleaseAll();      // a key's "up" may have been lost with it
             _full = true;
         }
-        lock (_paceLock) { _ackMs = _baseMs = _minNow = -1; _minAt = 0; _needRuns = 2; }   // another distance
+        lock (_paceLock) { _ackMs = _baseMs = _minNow = -1; _minAt = 0; _needRuns = 2; _bytesWin = StartBytes; }   // another link
         _goodRuns = 0;
     }
 
