@@ -154,7 +154,7 @@ internal sealed unsafe class Direct
         if (_pc < 0 || rtcGetSelectedCandidatePair(_pc, a, 512, b, 512) < 0) return "unknown route";
         string both = Text(a) + " " + Text(b);
         return both.Contains("typ relay", StringComparison.Ordinal) ? "over a TURN server"
-             : both.Contains("typ srflx", StringComparison.Ordinal) || both.Contains("typ prflx", StringComparison.Ordinal) ? "across networks" : "on the local network";
+             : both.Contains("typ srflx", StringComparison.Ordinal) ? "across networks" : "without a server in between";
     }
 
     /// <summary>The session's STUN / TURN servers as the library takes them (stun:host:port, turn:user:password@host:port; UDP only).</summary>

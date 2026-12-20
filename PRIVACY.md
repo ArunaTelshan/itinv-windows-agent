@@ -10,6 +10,12 @@ What the agent sends to that server, and what it does on the PC, is decided by t
 - when the organisation switches the features on: the PC's Windows location, blocked programs and devices, and
   blocked websites.
 
+During a remote support session, the PC's screen and the chat are sent to the technician who started the session: through
+that server, or directly to the technician's browser when the organisation allows direct connections. To set up a direct
+connection, the PC tells the browser its network addresses, and asks an address finder (a STUN server) or a relay
+(a TURN server) chosen by the organisation for its public address. Such a server sees the PC's internet address, and a
+relay passes the session on encrypted, so it cannot read it.
+
 It does not read documents, files, e-mail, browsing history or passwords. Local administrator passwords that the
 agent manages for the organisation are sent only to that server, and never written to disk or to the agent's log.
 
