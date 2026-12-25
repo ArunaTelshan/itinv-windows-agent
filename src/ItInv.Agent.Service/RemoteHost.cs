@@ -14,6 +14,9 @@ namespace ItInv.Agent.Service;
 ///   Ask the person  - someone signed in and the screen unlocked: the app asks them (30 s, no answer = no); else refused
 ///   Unattended      - connects at once; whoever is signed in sees who connected, and can stop it
 ///   Off             - refused
+/// An order can pick up a session whose connection dropped ("resume": that session's id): the person who already said
+/// yes to the same technician is not asked again within 10 minutes of the drop, while they are still signed in. After
+/// a sign-out or a restart they are asked, and a session the person stopped is never picked up.
 /// The helper (remote\ItInv.Agent.Remote.exe) runs as SYSTEM in the console session so it can show and control the
 /// lock screen, the sign-in screen and UAC. The person's app gets the session's state, chat and Stop through the pipe
 /// (rc-events, rc-answer, rc-chat, rc-stop), only for the person signed in to that session.
@@ -28,6 +31,17 @@ public sealed class RemoteHost(ILogger<RemoteHost> log, EngineHost engine) : Bac
     private readonly object _lock = new();
     private Live? _live;
     private readonly Dictionary<string, long> _used = [];
+    private Yes? _yes;                                     // the person's last yes, for picking a dropped session up
+    private readonly HashSet<string> _stopped = [];        // sessions the person stopped (until the service restarts)
+
+    private sealed class Yes(string userSid, string tech, DateTime until)
+    {
+        public string UserSid { get; } = userSid;
+        public string Tech { get; } = tech;
+        public DateTime Until { get; } = until;
+        public HashSet<string> Sids { get; } = [];
+        public DateTime? Dropped { get; set; }
+    }
     private TaskCompletionSource _changed = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private int _version;
 
@@ -45,6 +59,8 @@ public sealed class RemoteHost(ILogger<RemoteHost> log, EngineHost engine) : Bac
         public string? Why { get; set; }
         public DateTime AskUntil { get; set; }
         public bool Viewer { get; set; }
+        /// <summary>It ended because the connection dropped (or a session that picks it up took over): nobody ended it.</summary>
+        public bool Lost { get; set; }
         public bool Locked { get; set; }
         /// <summary>Wallpaper and animations off on the person's screen while connected (the viewer can switch it off).</summary>
         public bool Fx { get; set; } = true;
@@ -85,7 +101,8 @@ public sealed class RemoteHost(ILogger<RemoteHost> log, EngineHost engine) : Bac
             foreach (var k in _used.Where(kv => kv.Value < now - 3600).Select(kv => kv.Key).ToList()) _used.Remove(k);
             if (!_used.TryAdd(sid, now)) return Fail("order already used");
         }
-        _ = Task.Run(() => Start(sid, url, token, tech.Length > 0 ? tech : "IT", mode, minutes));
+        string resume = S(o, "resume");
+        _ = Task.Run(() => Start(sid, url, token, tech.Length > 0 ? tech : "IT", mode, minutes, resume));
         return Ok();
     }
 
@@ -107,28 +124,42 @@ public sealed class RemoteHost(ILogger<RemoteHost> log, EngineHost engine) : Bac
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return false; }
     }
 
-    private async Task Start(string sid, string url, string token, string tech, string mode, int minutes)
+    private async Task Start(string sid, string url, string token, string tech, string mode, int minutes, string resume)
     {
         uint? console = SessionLauncher.ConsoleSession();
         var user = console is uint c ? SessionLauncher.SignedIn(c) : null;
         bool locked = console is uint c2 && SessionLauncher.Locked(c2);
         string person = user is { } u ? ShortName(u.Name) : "";
+        bool stopped, known;                               // known: this person already said yes to this technician
+        lock (_lock)
+        {
+            stopped = resume.Length > 0 && _stopped.Contains(resume);
+            known = resume.Length > 0 && !stopped && _yes is { } y && y.Sids.Contains(resume) && y.Tech == tech && y.UserSid == user?.Sid
+                && DateTime.UtcNow < y.Until && (y.Dropped is null || DateTime.UtcNow - y.Dropped < TimeSpan.FromMinutes(10));
+        }
+        bool ask = mode == "ask" && !known;
         string? refuse =
+            stopped ? "The person at the PC stopped the session." :
             mode == "off" ? "Remote support is turned off for this PC." :
             console is null ? "This PC has no screen session right now." :
-            mode == "ask" && user is null ? "Nobody is signed in to this PC to say yes." :
-            mode == "ask" && locked ? "The PC is locked, so nobody can say yes." : null;
+            ask && user is null ? "Nobody is signed in to this PC to say yes." :
+            ask && locked ? "The PC is locked, so nobody can say yes." : null;
 
         var live = new Live(sid, tech, mode, console ?? 0, minutes) { UserSid = user?.Sid, Person = person, Locked = locked };
         Live? old;
-        lock (_lock) { old = _live; _live = live; Bump(); }
+        lock (_lock)
+        {
+            old = _live; _live = live;
+            if (known) { _yes!.Sids.Add(sid); if (old is not null && _yes.Sids.Contains(old.Sid)) old.Lost = true; }
+            Bump();
+        }
         if (old is not null && old.Phase != "ended") Bye(old, "Another remote session was started.");
 
-        log.LogInformation("remote: {Tech} asked to connect (mode {Mode}, signed in: {User}, locked: {Locked}){Refused}", tech, mode, user?.Name ?? "nobody", locked, refuse is null ? "" : " - refused: " + refuse);
+        log.LogInformation("remote: {Tech} asked to connect (mode {Mode}, signed in: {User}, locked: {Locked}){Again}{Refused}", tech, mode, user?.Name ?? "nobody", locked, known ? " - picks up a dropped session" : "", refuse is null ? "" : " - refused: " + refuse);
         var settings = new JsonObject
         {
             ["url"] = url, ["token"] = token, ["minutes"] = minutes,
-            ["wait"] = mode == "ask", ["status"] = mode == "ask" ? "Waiting for " + person + " to allow the connection..." : "",
+            ["wait"] = ask, ["status"] = ask ? "Waiting for " + person + " to allow the connection..." : "",
         };
         if (refuse is not null) settings["refuse"] = refuse;
         try
@@ -146,7 +177,7 @@ public sealed class RemoteHost(ILogger<RemoteHost> log, EngineHost engine) : Bac
         if (refuse is not null) { Ended(live, refuse, keepHelper: true); return; }
 
         if (user is not null) ShowApp(live);
-        if (mode == "ask")
+        if (ask)
         {
             lock (_lock) { live.Phase = "asking"; live.AskUntil = DateTime.UtcNow.AddSeconds(AskSeconds); Bump(); }
             var done = await Task.WhenAny(live.Answer.Task, Task.Delay(TimeSpan.FromSeconds(AskSeconds + 2)));
@@ -159,6 +190,7 @@ public sealed class RemoteHost(ILogger<RemoteHost> log, EngineHost engine) : Bac
                 return;
             }
             log.LogInformation("remote: {Person} allowed {Tech} to connect", person, tech);
+            lock (_lock) { _yes = new Yes(live.UserSid ?? "", tech, DateTime.UtcNow.AddMinutes(minutes)); _yes.Sids.Add(sid); }
             Write(live, new JsonObject { ["t"] = "go" });
         }
         lock (_lock) { if (live.Phase != "ended") { live.Phase = "on"; Bump(); } }
@@ -210,7 +242,13 @@ public sealed class RemoteHost(ILogger<RemoteHost> log, EngineHost engine) : Bac
                     case "chat": AddChat(live, "it", S(m, "text")); break;
                     case "fx": lock (_lock) { live.Fx = m["on"] is JsonValue fv && fv.TryGetValue(out bool fon) && fon; Bump(); } break;
                     case "log": log.LogInformation("remote helper: {Text}", S(m, "text", 500)); break;
-                    case "end": lock (_lock) live.Why ??= S(m, "why", 300); break;
+                    case "end":
+                        lock (_lock)
+                        {
+                            if (live.Why is null) live.Lost = m["lost"] is JsonValue lv && lv.TryGetValue(out bool lost) && lost;
+                            live.Why ??= S(m, "why", 300);
+                        }
+                        break;
                 }
             }
         }
@@ -229,6 +267,11 @@ public sealed class RemoteHost(ILogger<RemoteHost> log, EngineHost engine) : Bac
             live.Phase = "ended";
             live.Why ??= why;
             live.Answer.TrySetResult(false);
+            if (_yes is not null && _yes.Sids.Contains(live.Sid))
+            {
+                if (!live.Lost) _yes = null;                                   // ended on purpose: the next one asks again
+                else if (_live == live) _yes.Dropped = DateTime.UtcNow;
+            }
             Bump();
         }
         // the app shows "ended" for a moment, then the session is forgotten
@@ -377,6 +420,11 @@ public sealed class RemoteHost(ILogger<RemoteHost> log, EngineHost engine) : Bac
         Live? l;
         lock (_lock) l = _live;
         if (l is null || l.Sid != sid || !Mine(l, who) || l.Phase == "ended") return Fail("no such session");
+        lock (_lock)
+        {
+            _stopped.Add(l.Sid);
+            if (_yes is not null && _yes.Sids.Contains(l.Sid)) { _stopped.UnionWith(_yes.Sids); _yes = null; }
+        }
         if (l.Phase == "asking") l.Answer.TrySetResult(false);
         else Bye(l, l.Person + " stopped the session.");
         return Ok();

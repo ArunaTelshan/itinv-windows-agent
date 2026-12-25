@@ -9,7 +9,7 @@
 // then {"t":"go"} (may stream now), {"t":"status","text"}, {"t":"chat","text"} (the person's reply),
 //      {"t":"screen","locked":bool}, {"t":"bye","why"}
 // stdout, to the service: {"t":"ready"}, {"t":"viewer"} (the technician's browser joined), {"t":"chat","text"} (from IT),
-//      {"t":"log","text"}, {"t":"end","why"}
+//      {"t":"log","text"}, {"t":"end","why","lost"} (lost: the connection dropped, nobody ended it)
 using System.Collections.Concurrent;
 using System.Text;
 using System.Text.Json.Nodes;
@@ -118,7 +118,7 @@ internal sealed class Session(Settings s)
     private readonly object _inLock = new();
     private List<string>? _early = [];        // input that came by the direct link before the relay's last input did
     private string? _why;
-    private bool _tellViewer = true;
+    private bool _tellViewer = true, _lost;
     private volatile bool _go, _viewer, _full;
     private volatile int _monitor;
     private volatile string _status = "";
@@ -144,21 +144,21 @@ internal sealed class Session(Settings s)
         new Thread(() => StdinLoop(stdin)) { IsBackground = true, Name = "stdin" }.Start();
         var capture = new Thread(CaptureLoop) { IsBackground = true, Name = "capture" };
         capture.Start();
-        _ = _link.ReceiveAsync(OnText).ContinueWith(t => End(t.Result, false), TaskScheduler.Default);
+        _ = _link.ReceiveAsync(OnText).ContinueWith(t => End(t.Result, false, true), TaskScheduler.Default);
         if (!_done.Wait(TimeSpan.FromMinutes(s.Minutes))) End("the time for this session is up");
         capture.Join(3000);
         if (_tellViewer) _link.SendText(new JsonObject { ["t"] = "bye", ["why"] = _why }.ToJsonString());
         _link.CloseAsync().Wait(5000);
-        Program.Out(new JsonObject { ["t"] = "end", ["why"] = _why });
+        Program.Out(new JsonObject { ["t"] = "end", ["why"] = _why, ["lost"] = _lost });
         return 0;
     }
 
-    private void End(string why, bool tellViewer = true)
+    private void End(string why, bool tellViewer = true, bool lost = false)
     {
         lock (_done)
         {
             if (_done.IsSet) return;
-            _why = why; _tellViewer = tellViewer;
+            _why = why; _tellViewer = tellViewer; _lost = lost;
             _done.Set();
         }
     }
@@ -250,7 +250,7 @@ internal sealed class Session(Settings s)
                 return;
             case "stop":
             case "ended":
-                End("the technician left", false);
+                End("The connection was lost.", false, true);      // a technician who closes the viewer says "bye" first
                 return;
             case "bye":
                 End("the technician ended the session", false);

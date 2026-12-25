@@ -38,13 +38,26 @@ public sealed class RemoteUi
     private TextBox? _input;
     private Grid? _tabPart, _panelPart;
 
-    public void Start()
+    public async void Start()
     {
-        _instance = new Mutex(true, InstanceName, out bool first);
-        if (!first) { Quit(); return; }
+        // The copy of the last session may still be closing, or it carries on with this one: wait for it, so the person
+        // is never left without the bar and its Stop.
+        try
+        {
+            _instance = new Mutex(false, InstanceName);
+            int tries = 0;
+            while (!Mine(_instance)) { if (++tries > 40) { Quit(); return; } await Task.Delay(300); }
+        }
+        catch (Exception e) { Log.Error("remote", e); Quit(); return; }
         Log.Info("remote: started");
         VisualFx.RestoreLeftover();   // an earlier session that ended without putting the wallpaper / animations back
         _ = Loop();
+    }
+
+    private static bool Mine(Mutex m)
+    {
+        try { return m.WaitOne(0); }
+        catch (AbandonedMutexException) { return true; }       // the other copy has ended
     }
 
     private async Task Loop()
@@ -66,15 +79,45 @@ public sealed class RemoteUi
                 string phase = J.S(r.Data, "phase");
                 if (phase is "none" or "") break;
                 Apply(r.Data, phase);
-                if (phase == "ended") { await Task.Delay(6000); break; }
+                if (phase == "ended" && !await PickedUp()) break;
             }
         }
         catch (Exception e) { Log.Error("remote", e); }
         Quit();
     }
 
+    /// <summary>
+    /// A session ended: its last message stays for 6 s. When the connection only dropped, IT may pick the session up in
+    /// that time (a new session): then this carries on with the same windows. False = nothing came, close.
+    /// </summary>
+    private async Task<bool> PickedUp()
+    {
+        var close = Task.Delay(6000);
+        while (true)
+        {
+            var next = ServiceClient.Call(new JsonObject { ["cmd"] = "rc-events", ["v"] = _v.ToString() });
+            if (await Task.WhenAny(next, close) == close) return false;
+            var r = await next;
+            if (!r.Ok || r.Data is null) { await close; return false; }
+            string phase = J.S(r.Data, "phase");
+            if (phase is "none" or "") return false;
+            _v = (int)J.L(r.Data, "v");
+            if (J.S(r.Data, "sid") == _sid) continue;
+            Apply(r.Data, phase);
+            if (phase != "ended") return true;
+        }
+    }
+
     private void Apply(JsonObject d, string phase)
     {
+        if (J.S(d, "sid") != _sid)
+        {
+            // another session than before (or the first): its own question, chat numbering and Stop
+            _answered = false; _lastChat = 0;
+            if (_stop is not null) { _stop.IsEnabled = true; _stop.Visibility = Visibility.Visible; }
+            if (_input is not null) _input.IsEnabled = true;
+            if (_send is not null) _send.IsEnabled = true;
+        }
         _sid = J.S(d, "sid");
         _tech = J.S(d, "tech") is { Length: > 0 } t ? t : "IT";
         bool viewer = J.B(d, "viewer");
@@ -132,32 +175,45 @@ public sealed class RemoteUi
     }
 
     /// <summary>
-    /// Lets the person move a window by dragging any empty part of it (these windows have no title bar). The move starts
-    /// only once the pointer has travelled a few pixels, so a plain click (the chat tab) still works as a click.
+    /// Lets the person move a window by dragging any empty part of it (these windows have no title bar). The window
+    /// follows the pointer itself: Windows' own move loop (WM_NCLBUTTONDOWN) never saw the button that WinUI had already
+    /// taken, so it went into "move" mode and waited for a second click. The pointer is captured from the press, so a
+    /// quick drag does not leave the small window behind; a press that does not travel is a click (the chat tab).
     /// </summary>
-    private static void Draggable(Window w, UIElement surface)
+    private static void Draggable(Window w, UIElement surface, Action? click = null)
     {
-        Windows.Foundation.Point? down = null;
+        Point at = default, from = default;       // where the pointer and the window were at the press (screen pixels)
+        bool down = false, moving = false;
         surface.PointerPressed += (_, e) =>
         {
             var pt = e.GetCurrentPoint(surface);
-            down = pt.Properties.IsLeftButtonPressed ? pt.Position : null;
+            if (!pt.Properties.IsLeftButtonPressed) return;
+            if (!GetCursorPos(out at)) return;
+            from = new Point { X = w.AppWindow.Position.X, Y = w.AppWindow.Position.Y };
+            down = surface.CapturePointer(e.Pointer);
+            moving = false;
         };
-        surface.PointerReleased += (_, _) => down = null;
-        surface.PointerMoved += (_, e) =>
+        surface.PointerMoved += (_, _) =>
         {
-            if (down is not { } d) return;
-            var pt = e.GetCurrentPoint(surface);
-            if (!pt.Properties.IsLeftButtonPressed) { down = null; return; }
-            if (Math.Abs(pt.Position.X - d.X) < 4 && Math.Abs(pt.Position.Y - d.Y) < 4) return;
-            down = null;
-            try
-            {
-                ReleaseCapture();
-                SendMessageW(WinRT.Interop.WindowNative.GetWindowHandle(w), 0x00A1, 2, 0);   // WM_NCLBUTTONDOWN, HTCAPTION: Windows moves it
-            }
-            catch (Exception) { }
+            if (!down || !GetCursorPos(out var now)) return;
+            int dx = now.X - at.X, dy = now.Y - at.Y;
+            if (!moving && Math.Abs(dx) < 5 && Math.Abs(dy) < 5) return;
+            moving = true;
+            w.AppWindow.Move(new Windows.Graphics.PointInt32(from.X + dx, from.Y + dy));
         };
+        surface.PointerReleased += (_, e) =>
+        {
+            if (!down) return;
+            down = false;
+            surface.ReleasePointerCapture(e.Pointer);
+            if (!moving) { click?.Invoke(); return; }
+            // never left hanging over the edge of its screen, where its buttons could not be reached
+            var ap = w.AppWindow;
+            var wa = DisplayArea.GetFromWindowId(ap.Id, DisplayAreaFallback.Nearest).WorkArea;
+            var fit = Fit(ap.Position.X, ap.Position.Y, ap.Size.Width, ap.Size.Height, wa);
+            if (fit.X != ap.Position.X || fit.Y != ap.Position.Y) ap.Move(new Windows.Graphics.PointInt32(fit.X, fit.Y));
+        };
+        surface.PointerCaptureLost += (_, _) => down = false;
     }
 
     /// <summary>Resize a window keeping its right edge (chat) or its centre (bar), and its top, inside its own screen.</summary>
@@ -404,7 +460,6 @@ public sealed class RemoteUi
         tabStack.Children.Add(icon); tabStack.Children.Add(arrow); tabStack.Children.Add(_tabBadge);
         _tabPart = new Grid { Background = new SolidColorBrush(Colors.Transparent) };
         _tabPart.Children.Add(tabStack);
-        _tabPart.Tapped += (_, _) => OpenChat(true);
         ToolTipService.SetToolTip(_tabPart, "Chat with IT");
 
         // open: messages and a reply box
@@ -450,7 +505,7 @@ public sealed class RemoteUi
         root.Children.Add(_panelPart);
         var chatSurface = Surface(root, 6);
         _chat = MakeWindow(chatSurface, "Chat with IT");
-        Draggable(_chat, chatSurface);
+        Draggable(_chat, chatSurface, () => { if (!_chatOpen) OpenChat(true); });
         _chat.AppWindow.Closing += (_, e) => { if (_quitting) return; e.Cancel = true; OpenChat(false); };
         Place(_chat, 40, 120, "right");
         _chat.Activate();
@@ -540,11 +595,10 @@ public sealed class RemoteUi
     [System.Runtime.InteropServices.DllImport("user32.dll")]
     private static extern uint GetDpiForWindow(IntPtr hwnd);
 
-    [System.Runtime.InteropServices.DllImport("user32.dll")]
-    private static extern bool ReleaseCapture();
+    private struct Point { public int X, Y; }
 
     [System.Runtime.InteropServices.DllImport("user32.dll")]
-    private static extern nint SendMessageW(nint hwnd, uint msg, nint wparam, nint lparam);
+    private static extern bool GetCursorPos(out Point p);
 
     [System.Runtime.InteropServices.DllImport("user32.dll")]
     private static extern nint GetForegroundWindow();

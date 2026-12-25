@@ -15,7 +15,9 @@ internal sealed class Link : IDisposable
     public async Task ConnectAsync(Uri url, string token, TimeSpan timeout)
     {
         _ws.Options.SetRequestHeader("Authorization", "Bearer " + token);
-        _ws.Options.KeepAliveInterval = TimeSpan.FromSeconds(20);
+        // a dead network is noticed within about 20 s (the relay answers the pings), so the session can be picked up again
+        _ws.Options.KeepAliveInterval = TimeSpan.FromSeconds(5);
+        _ws.Options.KeepAliveTimeout = TimeSpan.FromSeconds(15);
         using var cts = new CancellationTokenSource(timeout);
         await _ws.ConnectAsync(url, cts.Token);
         _sender = Task.Run(SendLoop);
@@ -56,7 +58,7 @@ internal sealed class Link : IDisposable
             return "connection closed";
         }
         catch (OperationCanceledException) { return "stopped"; }
-        catch (WebSocketException e) { return "connection lost (" + e.WebSocketErrorCode + ")"; }
+        catch (WebSocketException e) { Program.Log("relay: connection lost (" + e.WebSocketErrorCode + ")"); return "The connection was lost."; }
     }
 
     /// <summary>Send what is queued (up to 2 s), then close.</summary>
